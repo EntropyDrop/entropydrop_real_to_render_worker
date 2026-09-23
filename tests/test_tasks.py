@@ -525,7 +525,8 @@ def test_handoff_failure_keeps_pending_skin_and_retries(monkeypatch):
     assert scheduled[-1]["delay_seconds"] == 2
 
 
-def test_poll_job_uses_configured_hard_timeout(monkeypatch):
+@pytest.mark.parametrize("promoted", [False, True])
+def test_poll_job_uses_configured_hard_timeout(monkeypatch, promoted):
     captured = {}
 
     class FakeQueue:
@@ -547,7 +548,7 @@ def test_poll_job_uses_configured_hard_timeout(monkeypatch):
         ),
     )
     monkeypatch.setattr(tasks, "Queue", FakeQueue)
-    monkeypatch.setattr(tasks, "redis_connection", lambda: object())
+    monkeypatch.setattr(tasks, "redis_connection", lambda: SimpleNamespace(get=lambda key: b"1" if promoted else None))
     monkeypatch.setattr(
         tasks.Job,
         "fetch",
@@ -565,7 +566,8 @@ def test_poll_job_uses_configured_hard_timeout(monkeypatch):
         pipeline=tasks.SkinPipelineParams.from_payload(PIPELINE_PAYLOAD),
     )
 
-    assert captured["name"] == "queue_real_to_render"
+    assert captured["name"] == ("high_" if promoted else "") + "queue_real_to_render"
+    assert captured["args"][4] == ("high_" if promoted else "")
     assert captured["task"] == "tasks.poll_real_to_render"
     assert captured["args"][-2] == MODEL_VERSION
     assert captured["args"][-1] == PIPELINE_PAYLOAD
@@ -573,7 +575,8 @@ def test_poll_job_uses_configured_hard_timeout(monkeypatch):
     assert captured["retry"].max == 5
 
 
-def test_render_to_uv_handoff_has_bounded_rq_retry(monkeypatch):
+@pytest.mark.parametrize("promoted", [False, True])
+def test_render_to_uv_handoff_has_bounded_rq_retry(monkeypatch, promoted):
     captured = {}
 
     class FakeQueue:
@@ -596,7 +599,7 @@ def test_render_to_uv_handoff_has_bounded_rq_retry(monkeypatch):
         ),
     )
     monkeypatch.setattr(tasks, "Queue", FakeQueue)
-    monkeypatch.setattr(tasks, "redis_connection", lambda: object())
+    monkeypatch.setattr(tasks, "redis_connection", lambda: SimpleNamespace(get=lambda key: b"1" if promoted else None))
     monkeypatch.setattr(
         tasks.Job,
         "fetch",
@@ -613,7 +616,7 @@ def test_render_to_uv_handoff_has_bounded_rq_retry(monkeypatch):
         DMR_mappings_dir="mappings_256x512",
     )
 
-    assert captured["name"] == "queue_render_to_uv"
+    assert captured["name"] == ("high_" if promoted else "") + "queue_render_to_uv"
     assert captured["args"][-3:] == (
         MODEL_VERSION,
         "SKING_DDJ_v66.pt",

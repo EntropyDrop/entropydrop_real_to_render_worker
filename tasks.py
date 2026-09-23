@@ -30,6 +30,7 @@ from provider import (
     VIOLATION_ERROR_MESSAGE,
 )
 from storage import ObjectStorage
+from queue_priority import effective_queue_prefix
 
 
 STAGE = "real_to_render"
@@ -396,6 +397,7 @@ def schedule_poll(
 ) -> Job:
     settings = get_settings()
     job_id = f"real_to_render_poll_{log_id}_{poll_number}"
+    queue_prefix = effective_queue_prefix(redis_connection(), log_id, queue_prefix)
     try:
         return Job.fetch(job_id, connection=redis_connection())
     except NoSuchJobError:
@@ -956,6 +958,7 @@ def enqueue_render_to_uv_once(
 ) -> Job:
     settings = get_settings()
     connection = redis_connection()
+    queue_prefix = effective_queue_prefix(connection, log_id, queue_prefix)
     job_id = f"generation_{log_id}_render_to_uv"
     try:
         return Job.fetch(job_id, connection=connection)
