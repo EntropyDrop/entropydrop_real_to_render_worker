@@ -35,8 +35,10 @@ adds a positive `CreditLog(action="refund")`.
 - Moderation, unknown statuses, malformed responses, invalid input, and other
   non-network errors fail immediately without retrying.
 - Intermediate failures remain in progress. Only terminal failure triggers
-  the backend's idempotent refund, after which it appends: "Your credits have
-  been refunded. Please try again." The reason is also shown in English.
+  the existing backend's idempotent refund. The worker includes the English
+  reason and "Your credits have been refunded. Please try again." in its final
+  error message; the backend commits this message and the refund together.
+  This behavior requires deploying only this worker.
 - The 320-second provider wait is soft; polling slows to once per minute.
 - The hard provider wait defaults to 1800 seconds. Result recovery continues
   for up to 5400 seconds, below the result URL's two-hour lifetime.

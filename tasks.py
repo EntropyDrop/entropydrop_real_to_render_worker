@@ -40,6 +40,7 @@ from queue_priority import effective_queue_prefix
 STAGE = "real_to_render"
 MAX_AUTOMATIC_RETRIES = 3
 UNKNOWN_ERROR_MESSAGE = "The request failed for an unknown reason."
+REFUNDED_CREDITS_MESSAGE = "Your credits have been refunded. Please try again."
 BYTES_PER_MB = 1024 * 1024
 logger = logging.getLogger("rq.job")
 _active_stage_task = ContextVar("active_stage_task", default=None)
@@ -319,6 +320,13 @@ def report_status(log_id: str, status: str, **fields) -> None:
     payload.update(
         {key: value for key, value in fields.items() if value is not None}
     )
+    if status == "failed":
+        # The existing backend refunds terminal failures in the same transaction
+        # that publishes this message to the user. No backend change is needed.
+        reason = (payload.get("error_msg") or UNKNOWN_ERROR_MESSAGE).strip()
+        if REFUNDED_CREDITS_MESSAGE not in reason:
+            reason = f"{reason} {REFUNDED_CREDITS_MESSAGE}"
+        payload["error_msg"] = reason
     connection.lpush(
         settings.result_queue_key,
         json.dumps(payload, ensure_ascii=False),
@@ -524,6 +532,9 @@ def fail_stage(
     report_status(
         log_id,
         "failed",
+        # Handoff failures happen after pending_skin; use the backend's existing
+        # second-stage failure contract so it can refund this terminal failure.
+        stage="render_to_uv" if failure_reason == "enqueue_render_to_uv" else STAGE,
         provider_task_id=provider_task_id,
         failure_reason=failure_reason,
         error_msg=message,

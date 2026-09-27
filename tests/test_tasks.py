@@ -1073,6 +1073,7 @@ def test_handoff_network_failure_exhausts_budget_without_regeneration(retry_flow
     assert flow.state["retry_count"] == "3"
     assert flow.reports[-1]["status"] == "failed"
     assert flow.reports[-1]["failure_reason"] == "enqueue_render_to_uv"
+    assert flow.reports[-1]["stage"] == "render_to_uv"
 
 
 def test_contended_stage_lock_keeps_recovered_job_queued(monkeypatch):
@@ -1102,3 +1103,32 @@ def test_immediate_submit_failure_obeys_same_retry_policy(retry_flow, status, er
     assert flow.queries == 0
     assert flow.reports[-1]["status"] == "failed"
     assert len([report for report in flow.reports if report["status"] == "failed"]) == 1
+
+
+@pytest.mark.parametrize("status,fields,expected_reason", [
+    ("processing", {"retrying": True, "error_msg": ""}, None),
+    ("failed", {"error_msg": "Image generation failed (generate failed)."}, "Image generation failed (generate failed)."),
+    ("failed", {"error_msg": "The generated image did not pass the background validation."}, "The generated image did not pass the background validation."),
+    ("failed", {"error_msg": "A network error prevented the request from completing."}, "A network error prevented the request from completing."),
+    ("failed", {"error_msg": tasks.VIOLATION_ERROR_MESSAGE}, tasks.VIOLATION_ERROR_MESSAGE),
+    ("failed", {}, tasks.UNKNOWN_ERROR_MESSAGE),
+    ("processing", {"provider_submission_state": "unknown"}, tasks.UNKNOWN_ERROR_MESSAGE),
+])
+def test_result_queue_includes_refund_guidance_only_for_terminal_failure(monkeypatch, status, fields, expected_reason):
+    queued = []
+    connection = SimpleNamespace(
+        hget=lambda *args: MODEL_VERSION.encode(),
+        lpush=lambda key, payload: queued.append(json.loads(payload)),
+    )
+    monkeypatch.setattr(tasks, "redis_connection", lambda: connection)
+    monkeypatch.setattr(tasks, "get_settings", lambda: SimpleNamespace(result_queue_key="test-results"))
+    tasks.report_status("test-refund-message", status, **fields)
+    payload = queued[0]
+    if expected_reason is None:
+        assert payload["status"] == "processing"
+        assert tasks.REFUNDED_CREDITS_MESSAGE not in payload["error_msg"]
+    else:
+        assert payload["status"] == "failed"
+        assert payload["error_msg"] == f"{expected_reason} {tasks.REFUNDED_CREDITS_MESSAGE}"
+        tasks.report_status("test-refund-message", "failed", error_msg=payload["error_msg"])
+        assert queued[-1]["error_msg"].count(tasks.REFUNDED_CREDITS_MESSAGE) == 1
