@@ -9,7 +9,7 @@ not import or copy `SkingDataset/DDJ_real2render`.
 entropydrop_backend
   -> queue_real_to_render
   -> this CPU/I/O worker
-       submit provider task once
+       submit provider task (at most three automatic retries)
        persist provider_task_id in Redis and report it to the backend
        schedule one short poll every 10 seconds
        upload real_to_render_intermediate/<log_id>.png
@@ -23,12 +23,20 @@ adds a positive `CreditLog(action="refund")`.
 
 ## Failure policy
 
-- Provider `failed`, including `failure_reason="error"`: fail once, no retry.
-- Provider moderation failures: fail once, no retry.
-- Provider submit timeouts are marked `submit_unknown` and are never
-  resubmitted automatically, because the provider may already have charged.
-- Provider status, result download, normalization, S3 upload, and GPU handoff
-  errors are retried from persisted state without submitting a new generation.
+- A request has one shared budget of **three automatic retries** after the
+  initial attempt, persisted in Redis across worker restarts and all phases.
+- Provider `status="failed", error="generate failed"` and a render that fails
+  background/shape validation trigger a new generation using the same input.
+- Network failures (connection errors, timeouts, interrupted downloads, HTTP
+  408/429/5xx) retry the failed operation. Status/download retries keep the
+  accepted provider task; submit retries issue a new POST. The latter may incur
+  another provider charge if a timed-out POST was accepted, but never charge
+  the user again.
+- Moderation, unknown statuses, malformed responses, invalid input, and other
+  non-network errors fail immediately without retrying.
+- Intermediate failures remain in progress. Only terminal failure triggers
+  the backend's idempotent refund, after which it appends: "Your credits have
+  been refunded. Please try again." The reason is also shown in English.
 - The 320-second provider wait is soft; polling slows to once per minute.
 - The hard provider wait defaults to 1800 seconds. Result recovery continues
   for up to 5400 seconds, below the result URL's two-hour lifetime.
@@ -38,10 +46,8 @@ adds a positive `CreditLog(action="refund")`.
 - GPU handoff uses five bounded RQ retries. The billable Provider POST itself
   still uses `retry=None`.
 
-The provider documentation says `failure_reason="error"` may be resubmitted.
-This worker intentionally does not do so because a resubmission can create a
-second billable generation. An uncertain submit requires reconciliation by
-provider task lookup, billing records, or a future provider idempotency key.
+An interrupted worker with no known submission outcome still requires
+reconciliation; a confirmed network exception uses the bounded retry policy.
 
 ## Polling
 
@@ -49,7 +55,7 @@ The submit job returns after obtaining the provider task ID. It does not sleep.
 Each `poll_real_to_render` execution performs one GET and either:
 
 1. schedules another poll after `REAL_TO_RENDER_POLL_INTERVAL_SECONDS`;
-2. reports terminal failure; or
+2. schedules a bounded retry or reports terminal failure; or
 3. validates the generated silhouette, uploads the result, and hands off to
    `queue_render_to_uv`.
 

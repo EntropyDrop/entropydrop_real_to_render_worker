@@ -4,6 +4,7 @@ import requests
 from provider import (
     ProviderProtocolError,
     ProviderStatus,
+    ProviderTaskFailure,
     RealToRenderProvider,
 )
 
@@ -193,3 +194,23 @@ def test_result_download_falls_back_from_proxy_to_direct():
     )
     assert session.calls[0][2]["proxies"] == provider.proxies
     assert session.calls[1][2]["proxies"] is None
+
+
+@pytest.mark.parametrize("status,error", [
+    ("failed", "generate failed"),
+    ("violation", "我没法处理这个文件。"),
+])
+def test_submit_preserves_immediate_terminal_failure(status, error):
+    class TerminalSession(RecordingSession):
+        def post(self, url, **kwargs):
+            return FakeResponse({"id": "task-1", "status": status, "error": error})
+
+    provider = RealToRenderProvider(
+        base_url="https://provider.example", api_key="secret", model="model",
+        connect_timeout=5, read_timeout=20, download_timeout=30,
+        session=TerminalSession(),
+    )
+    with pytest.raises(ProviderTaskFailure) as failure:
+        provider.submit(["source"], "prompt", "1:1", "1K")
+    assert failure.value.status.status == status
+    assert failure.value.status.error == error

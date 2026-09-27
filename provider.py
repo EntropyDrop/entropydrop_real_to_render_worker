@@ -2,6 +2,15 @@ from dataclasses import dataclass
 from typing import Any
 
 import requests
+from botocore.exceptions import (
+    ConnectionClosedError,
+    ConnectTimeoutError,
+    EndpointConnectionError,
+    ProxyConnectionError,
+    ReadTimeoutError,
+)
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
 
 TERMINAL_FAILURE_STATUSES = {"failed", "violation"}
@@ -10,6 +19,29 @@ KNOWN_STATUSES = TERMINAL_STATUSES | {"running"}
 VIOLATION_ERROR_MESSAGE = (
     "The image contains invalid or prohibited content."
 )
+
+
+def is_network_error(error: Exception | str) -> bool:
+    if isinstance(error, requests.HTTPError):
+        status_code = getattr(error.response, "status_code", 0)
+        return status_code in {408, 429} or 500 <= status_code < 600
+    return isinstance(
+        error,
+        (
+            requests.ConnectionError,
+            requests.Timeout,
+            requests.exceptions.ChunkedEncodingError,
+            ConnectionError,
+            TimeoutError,
+            ConnectionClosedError,
+            ConnectTimeoutError,
+            EndpointConnectionError,
+            ProxyConnectionError,
+            ReadTimeoutError,
+            RedisConnectionError,
+            RedisTimeoutError,
+        ),
+    )
 
 
 class ProviderProtocolError(RuntimeError):
@@ -69,6 +101,12 @@ class ProviderStatus:
         )
 
 
+class ProviderTaskFailure(RuntimeError):
+    def __init__(self, status: ProviderStatus):
+        self.status = status
+        super().__init__(status.error or status.failure_reason or status.status)
+
+
 class RealToRenderProvider:
     def __init__(
         self,
@@ -125,7 +163,12 @@ class RealToRenderProvider:
             proxies=self.api_proxies,
         )
         response.raise_for_status()
-        task_id = str(response.json().get("id") or "").strip()
+        payload = response.json()
+        if "status" in payload:
+            status = ProviderStatus.from_payload(payload)
+            if status.status in TERMINAL_FAILURE_STATUSES:
+                raise ProviderTaskFailure(status)
+        task_id = str(payload.get("id") or "").strip()
         if not task_id:
             raise ProviderProtocolError(
                 "Provider submit response has no task id"

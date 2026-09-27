@@ -9,7 +9,7 @@ from rq.exceptions import NoSuchJobError
 
 import tasks
 from images import InvalidShapeError
-from provider import ProviderStatus
+from provider import ProviderStatus, ProviderTaskFailure
 
 
 MODEL_VERSION = "SKING_DDJ_v66"
@@ -407,9 +407,10 @@ def test_result_download_timeout_is_retried_without_failing(monkeypatch):
     assert reports[-1][1]["retrying"] is True
 
 
-def test_result_url_refresh_preserves_original_recovery_deadline(monkeypatch):
+def test_result_download_forbidden_fails_without_retry(monkeypatch):
     saved = []
     scheduled = []
+    failures = []
     state = {
         "provider_status": "refresh_result_url",
         "result_url": "",
@@ -444,9 +445,7 @@ def test_result_url_refresh_preserves_original_recovery_deadline(monkeypatch):
     monkeypatch.setattr(
         tasks,
         "fail_stage",
-        lambda *args, **kwargs: (_ for _ in ()).throw(
-            AssertionError("an expired URL before the deadline must retry")
-        ),
+        lambda *args, **kwargs: failures.append((args, kwargs)),
     )
     monkeypatch.setattr(tasks.time, "time", lambda: 100.0)
 
@@ -467,11 +466,8 @@ def test_result_url_refresh_preserves_original_recovery_deadline(monkeypatch):
     )
     assert succeeded_update["result_deadline"] == 200.0
     assert succeeded_update["result_url_obtained_at"] == 50.0
-    assert any(
-        update.get("provider_status") == "refresh_result_url"
-        for update in saved
-    )
-    assert scheduled[-1]["delay_seconds"] == 2
+    assert len(failures) == 1
+    assert scheduled == []
 
 
 def test_handoff_failure_keeps_pending_skin_and_retries(monkeypatch):
@@ -696,12 +692,13 @@ def test_interrupted_submit_resumes_existing_provider_task(monkeypatch):
     assert reports[-1][1]["provider_task_id"] == "provider-existing"
 
 
-def test_submit_read_timeout_is_marked_unknown_without_resubmission(
+def test_submit_read_timeout_schedules_generation_retry(
     monkeypatch,
 ):
     saved = []
     reports = []
     failures = []
+    scheduled = []
 
     class FakeStorage:
         def download(self, source, is_public):
@@ -718,6 +715,7 @@ def test_submit_read_timeout_is_marked_unknown_without_resubmission(
         ),
     )
     monkeypatch.setattr(tasks, "load_state", lambda log_id: {})
+    monkeypatch.setattr(tasks, "schedule_poll", lambda **kwargs: scheduled.append(kwargs))
     monkeypatch.setattr(tasks, "object_storage", lambda: FakeStorage())
     monkeypatch.setattr(tasks, "image_data_url", lambda *args: "source")
     monkeypatch.setattr(tasks, "template_data_urls", lambda paths: [])
@@ -760,9 +758,11 @@ def test_submit_read_timeout_is_marked_unknown_without_resubmission(
         kwargs.get("submission_state") == "in_flight"
         for _, kwargs in saved
     )
-    assert saved[-1][1]["submission_state"] == "unknown"
-    assert reports[-1][1]["provider_submission_state"] == "unknown"
-    assert reports[-1][1]["requires_reconciliation"] is True
+    assert saved[-1][1]["submission_state"] == "retry_pending"
+    assert saved[-1][1]["retry_count"] == 1
+    assert reports[-1][0][1] == "processing"
+    assert reports[-1][1]["retrying"] is True
+    assert len(scheduled) == 1
 
 
 @pytest.mark.parametrize("submission_state", ["in_flight", "unknown"])
@@ -842,10 +842,263 @@ def test_submit_rejects_model_change_before_provider_call(monkeypatch):
             {
                 "model_version": MODEL_VERSION,
                 "error_origin": "model_pipeline_error",
-                "error_msg": (
-                    "Real-to-render model version changed within one task: "
-                    "task='SKING_DDJ_v66', state='SKING_DDJ_v67'"
-                ),
+                "error_msg": "The request failed for an unknown reason.",
             },
         )
     ]
+
+
+@pytest.fixture
+def retry_flow(monkeypatch):
+    """Run real submit/poll transitions with persisted state and no external I/O."""
+    state = {}
+    scheduled = []
+    reports = []
+    flow = SimpleNamespace(
+        state=state, scheduled=scheduled, reports=reports,
+        submissions=0, queries=0, downloads=0, uploads=0, handoffs=0,
+        submit_error=None, status_error=None, download_error=None,
+        shape_error=None, handoff_error=None, status="succeeded", error="",
+    )
+
+    def save(log_id, **fields):
+        state.update({key: str(value) for key, value in fields.items() if value is not None})
+
+    class Provider(SucceededProvider):
+        def submit(self, **kwargs):
+            flow.submissions += 1
+            if flow.submit_error:
+                raise flow.submit_error
+            return f"provider-{flow.submissions}"
+
+        def get_status(self, task_id):
+            flow.queries += 1
+            if flow.status_error:
+                raise flow.status_error
+            return ProviderStatus.from_payload({
+                "id": task_id, "status": flow.status, "error": flow.error,
+                "results": [{"url": f"https://example.invalid/{task_id}.png"}],
+            })
+
+        def download_result(self, url):
+            flow.downloads += 1
+            if flow.download_error:
+                raise flow.download_error
+            return b"render"
+
+    def validate(content):
+        if flow.shape_error:
+            raise flow.shape_error
+        return 1.0
+
+    def upload(*args):
+        flow.uploads += 1
+
+    def handoff(**kwargs):
+        if flow.handoff_error:
+            raise flow.handoff_error
+        flow.handoffs += 1
+
+    def advance():
+        job = scheduled.pop(0).copy()
+        job.pop("delay_seconds", None)
+        job["pipeline"] = job["pipeline"].to_payload()
+        tasks.poll_real_to_render(**job)
+
+    flow.advance = advance
+    flow.start = lambda: tasks.submit_real_to_render(
+        "retry-flow", True, "uploads/source.png", "image/png", "high_",
+        MODEL_VERSION, PIPELINE_PAYLOAD,
+    )
+    monkeypatch.setattr(tasks, "get_settings", poll_settings)
+    monkeypatch.setattr(tasks, "load_state", lambda log_id: state.copy())
+    monkeypatch.setattr(tasks, "save_state", save)
+    monkeypatch.setattr(tasks, "report_status", lambda log_id, status, **fields: reports.append({"status": status, **fields}))
+    monkeypatch.setattr(tasks, "schedule_poll", lambda **kwargs: scheduled.append(kwargs))
+    monkeypatch.setattr(tasks, "provider_client", lambda model: Provider())
+    monkeypatch.setattr(tasks, "object_storage", lambda: SimpleNamespace(download=lambda *args: b"source", upload_png=upload))
+    monkeypatch.setattr(tasks, "image_data_url", lambda *args: "data:source")
+    monkeypatch.setattr(tasks, "template_data_urls", lambda paths: [])
+    monkeypatch.setattr(tasks, "load_stage1_assets", lambda pipeline: ("prompt", ()))
+    monkeypatch.setattr(tasks, "normalize_combined_render", lambda content: (b"normalized", (1024, 1024)))
+    monkeypatch.setattr(tasks, "validate_combined_render_shape", validate)
+    monkeypatch.setattr(tasks, "enqueue_render_to_uv_once", handoff)
+    return flow
+
+
+@pytest.mark.parametrize("failure", ["generate_failed", "invalid_shape"])
+def test_generation_retries_three_times_then_fails(retry_flow, failure):
+    flow = retry_flow
+    if failure == "generate_failed":
+        flow.status, flow.error = "failed", "generate failed"
+    else:
+        flow.shape_error = InvalidShapeError(0.90)
+    flow.start()
+    for retry in range(1, 4):
+        flow.advance()  # Rejected result schedules another generation.
+        assert flow.state["retry_count"] == str(retry)
+        assert all(report["status"] != "failed" for report in flow.reports)
+        assert flow.state["result_url"] == ""
+        assert flow.state["result_deadline"] == ""
+        flow.advance()  # Submit the next generation.
+    flow.advance()
+    assert flow.submissions == 4
+    assert flow.state["terminal_status"] == "failed"
+    assert flow.reports[-1]["failure_reason"] == failure
+    assert flow.uploads == flow.handoffs == 0
+    assert flow.scheduled == []
+    assert len([report for report in flow.reports if report["status"] == "failed"]) == 1
+
+
+@pytest.mark.parametrize("phase", ["submit", "status", "download"])
+def test_network_retries_are_bounded_across_persisted_jobs(retry_flow, phase):
+    flow = retry_flow
+    setattr(flow, f"{phase}_error", requests.ReadTimeout("network unavailable"))
+    flow.start()
+    while flow.scheduled:
+        flow.advance()
+        assert int(flow.state.get("retry_count", 0)) <= 3
+    assert flow.state["retry_count"] == "3"
+    assert flow.reports[-1]["status"] == "failed"
+    assert "network error" in flow.reports[-1]["error_msg"]
+    assert flow.submissions == (4 if phase == "submit" else 1)
+    assert flow.queries == (4 if phase == "status" else 1 if phase == "download" else 0)
+    assert flow.downloads == (4 if phase == "download" else 0)
+    assert flow.uploads == flow.handoffs == 0
+
+
+def test_mixed_failures_share_retry_budget_and_can_succeed(retry_flow):
+    flow = retry_flow
+    flow.submit_error = requests.ConnectionError("connection refused")
+    flow.start()  # Retry 1.
+    flow.submit_error = None
+    flow.status, flow.error = "failed", "generate failed"
+    flow.advance()
+    flow.advance()  # Retry 2.
+    flow.status, flow.error = "succeeded", ""
+    flow.shape_error = InvalidShapeError()
+    flow.advance()
+    flow.advance()  # Retry 3.
+    flow.shape_error = None
+    flow.advance()
+    flow.advance()
+    assert flow.state["retry_count"] == "3"
+    assert flow.state["terminal_status"] == "handed_off"
+    assert flow.submissions == 4
+    assert flow.uploads == flow.handoffs == 1
+    assert all(report["status"] != "failed" for report in flow.reports)
+    assert flow.scheduled == []
+
+
+@pytest.mark.parametrize("status,error", [
+    ("violation", "我没法处理这个文件。"),
+    ("failed", "Invalid input parameters"),
+    ("unexpected", "Unknown status"),
+])
+def test_non_retryable_results_fail_immediately_in_english(retry_flow, status, error):
+    flow = retry_flow
+    flow.status, flow.error = status, error
+    flow.start()
+    flow.advance()
+    assert flow.submissions == 1
+    assert flow.scheduled == []
+    assert flow.reports[-1]["status"] == "failed"
+    expected = tasks.VIOLATION_ERROR_MESSAGE if status == "violation" else tasks.UNKNOWN_ERROR_MESSAGE
+    assert flow.reports[-1]["error_msg"] == expected
+    assert flow.handoffs == 0
+
+
+@pytest.mark.parametrize("phase", ["submit", "status", "download"])
+@pytest.mark.parametrize("status_code", [400, 401, 403, 408, 429, 500, 503])
+def test_http_errors_retry_only_transient_status_codes(retry_flow, phase, status_code):
+    flow = retry_flow
+    response = requests.Response()
+    response.status_code = status_code
+    setattr(flow, f"{phase}_error", requests.HTTPError("HTTP failure", response=response))
+    flow.start()
+    if phase != "submit":
+        flow.advance()
+    if status_code in {408, 429, 500, 503}:
+        assert flow.state["retry_count"] == "1"
+        assert flow.reports[-1]["status"] == "processing"
+        assert len(flow.scheduled) == 1
+    else:
+        assert flow.reports[-1]["status"] == "failed"
+        assert flow.scheduled == []
+
+
+def test_late_poll_from_previous_generation_is_ignored(retry_flow):
+    flow = retry_flow
+    flow.status, flow.error = "failed", "generate failed"
+    flow.start()
+    stale = flow.scheduled[0].copy()
+    flow.advance()
+    flow.advance()
+    flow.scheduled.insert(0, stale)
+    queries_before = flow.queries
+    flow.advance()
+    assert flow.queries == queries_before
+    assert flow.submissions == 2
+    assert flow.state["provider_task_id"] == "provider-2"
+    assert flow.state["retry_count"] == "1"
+    assert all(report["status"] != "failed" for report in flow.reports)
+
+
+def test_retry_enqueue_interruption_reuses_persisted_budget(retry_flow, monkeypatch):
+    flow = retry_flow
+    flow.status, flow.error = "failed", "generate failed"
+    flow.start()
+    original_poll = flow.scheduled[0].copy()
+    monkeypatch.setattr(tasks, "schedule_poll", lambda **kwargs: (_ for _ in ()).throw(ConnectionError("Redis unavailable")))
+    with pytest.raises(ConnectionError):
+        flow.advance()
+    assert flow.state["retry_count"] == "1"
+    assert flow.state["submission_state"] == "retry_pending"
+    monkeypatch.setattr(tasks, "schedule_poll", lambda **kwargs: flow.scheduled.append(kwargs))
+    flow.scheduled.append(original_poll)  # RQ recovers the interrupted execution.
+    flow.advance()
+    assert flow.state["retry_count"] == "1"
+    assert len(flow.scheduled) == 1
+    flow.advance()
+    assert flow.submissions == 2
+
+
+def test_handoff_network_failure_exhausts_budget_without_regeneration(retry_flow):
+    flow = retry_flow
+    flow.handoff_error = ConnectionError("Redis unavailable")
+    flow.start()
+    while flow.scheduled:
+        flow.advance()
+    assert flow.submissions == flow.uploads == 1
+    assert flow.state["retry_count"] == "3"
+    assert flow.reports[-1]["status"] == "failed"
+    assert flow.reports[-1]["failure_reason"] == "enqueue_render_to_uv"
+
+
+def test_contended_stage_lock_keeps_recovered_job_queued(monkeypatch):
+    from contextlib import nullcontext
+    monkeypatch.setattr(tasks, "stage_task_lock", lambda log_id: nullcontext(False))
+    monkeypatch.setattr(tasks, "get_settings", poll_settings)
+    monkeypatch.setattr(tasks, "load_state", lambda log_id: pytest.fail("locked task must not execute"))
+    result = tasks.submit_real_to_render("locked", True, "source.png")
+    assert isinstance(result, tasks.Retry)
+    assert result.max * result.intervals[0] > 380
+
+
+@pytest.mark.parametrize("status,error,retries", [
+    ("failed", "generate failed", 3),
+    ("violation", "我没法处理这个文件。", 0),
+    ("failed", "Something unexpected", 0),
+])
+def test_immediate_submit_failure_obeys_same_retry_policy(retry_flow, status, error, retries):
+    flow = retry_flow
+    flow.submit_error = ProviderTaskFailure(ProviderStatus.from_payload({
+        "id": "immediate-failure", "status": status, "error": error,
+    }))
+    flow.start()
+    while flow.scheduled:
+        flow.advance()
+    assert flow.submissions == 1 + retries
+    assert flow.queries == 0
+    assert flow.reports[-1]["status"] == "failed"
+    assert len([report for report in flow.reports if report["status"] == "failed"]) == 1
