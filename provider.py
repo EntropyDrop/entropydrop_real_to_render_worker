@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlparse
 
 import requests
 from botocore.exceptions import (
@@ -147,7 +148,10 @@ class RealToRenderProvider:
         prompt: str,
         aspect_ratio: str,
         image_size: str,
+        seed: int | None = None,
     ) -> str:
+        if seed is not None and (type(seed) is not int or not 0 <= seed <= 0xFFFFFFFF):
+            raise ValueError("seed must be an integer in [0, 4294967295]")
         response = self.session.post(
             f"{self.base_url}/v1/api/generate",
             headers=self.headers,
@@ -158,6 +162,7 @@ class RealToRenderProvider:
                 "imageSize": image_size,
                 "replyType": "async",
                 "images": images,
+                **({"seed": seed} if seed is not None else {}),
             },
             timeout=self.timeout,
             proxies=self.api_proxies,
@@ -189,8 +194,18 @@ class RealToRenderProvider:
         )
 
     def download_result(self, url: str) -> bytes:
-        routes = [self.proxies]
-        if self.proxies and self.download_direct_fallback:
+        def origin(value: str):
+            parsed = urlparse(value)
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            return parsed.scheme, parsed.hostname, port
+
+        # Results hosted by the configured API follow its explicit network route.
+        # External CDN/S3 results retain the existing download proxy/fallback.
+        if origin(url) == origin(self.base_url):
+            routes = [self.api_proxies]
+        else:
+            routes = [self.proxies]
+        if routes[0] and self.download_direct_fallback:
             routes.append(None)
 
         last_error: requests.RequestException | None = None

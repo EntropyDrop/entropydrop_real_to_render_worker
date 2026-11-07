@@ -90,6 +90,7 @@ class SkinPipelineParams:
     aspect_ratio: str
     dense_uv_checkpoint_file: str
     DMR_mappings_dir: str
+    seed: int | None = None
 
     @classmethod
     def from_payload(
@@ -99,6 +100,9 @@ class SkinPipelineParams:
         if not isinstance(payload, Mapping):
             raise ValueError("Missing or invalid skin pipeline parameters")
         try:
+            seed = payload.get("seed")
+            if seed is not None and (type(seed) is not int or not 0 <= seed <= 0xFFFFFFFF):
+                raise ValueError("seed must be an integer in [0, 4294967295]")
             template_files = payload["template_files"]
             string_fields = {
                 name: payload[name]
@@ -130,6 +134,7 @@ class SkinPipelineParams:
                     "dense_uv_checkpoint_file"
                 ],
                 DMR_mappings_dir=string_fields["DMR_mappings_dir"],
+                seed=seed,
             )
         except (KeyError, TypeError) as exc:
             raise ValueError(
@@ -151,7 +156,7 @@ class SkinPipelineParams:
         return pipeline
 
     def to_payload(self) -> dict[str, object]:
-        return {
+        payload = {
             "prompt_file": self.prompt_file,
             "template_files": list(self.template_files),
             "provider_model": self.provider_model,
@@ -160,6 +165,9 @@ class SkinPipelineParams:
             "dense_uv_checkpoint_file": self.dense_uv_checkpoint_file,
             "DMR_mappings_dir": self.DMR_mappings_dir,
         }
+        if self.seed is not None:
+            payload["seed"] = self.seed
+        return payload
 
 
 def _resource_path(root: str, filename: str, kind: str) -> Path:
@@ -399,12 +407,17 @@ def resolve_task_pipeline(
         if requested_pipeline is not None
         else None
     )
-    if (
-        task_pipeline is not None
-        and persisted_pipeline is not None
-        and task_pipeline != persisted_pipeline
-    ):
-        raise ValueError("Skin pipeline parameters changed within one task")
+    if task_pipeline is not None and persisted_pipeline is not None:
+        # The persisted request is authoritative during rolling upgrades. Older
+        # jobs have no seed; do not reinterpret them using a new caller's seed.
+        requested = task_pipeline.to_payload()
+        persisted = persisted_pipeline.to_payload()
+        if task_pipeline.seed is None or persisted_pipeline.seed is None:
+            requested.pop("seed", None)
+            persisted.pop("seed", None)
+        if requested != persisted:
+            raise ValueError("Skin pipeline parameters changed within one task")
+        task_pipeline = persisted_pipeline
     pipeline = task_pipeline or persisted_pipeline
     if pipeline is None:
         raise ValueError("Missing skin pipeline parameters")
@@ -994,6 +1007,7 @@ def submit_real_to_render(
                     prompt=prompt,
                     aspect_ratio=pipeline.aspect_ratio,
                     image_size=pipeline.image_size,
+                    **({"seed": pipeline.seed} if pipeline.seed is not None else {}),
                 )
                 timing["provider_task_id"] = provider_task_id
         except ProviderTaskFailure as exc:
