@@ -68,6 +68,44 @@ def _optional_http_url(name: str) -> str | None:
     return value
 
 
+def _optional_s3_routes(
+    name: str,
+    fallback_proxy: str | None,
+    direct_fallback: bool,
+) -> tuple[str | None, ...]:
+    raw = os.getenv(name, "").strip()
+    routes: list[str | None] = []
+    if raw:
+        for item in raw.split(","):
+            entry = item.strip()
+            if not entry:
+                continue
+            if entry.lower() in {"direct", "none"}:
+                route: str | None = None
+            else:
+                parsed = urlparse(entry)
+                if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+                    raise ValueError(
+                        f"{name} entries must be http://, https://, or 'direct'"
+                    )
+                route = entry
+            if route not in routes:
+                routes.append(route)
+    elif fallback_proxy:
+        routes.append(fallback_proxy)
+
+    if direct_fallback and None not in routes:
+        routes.append(None)
+    if not routes:
+        routes.append(None)
+    return tuple(routes)
+
+
+def _optional_path_str(name: str) -> str | None:
+    value = os.getenv(name, "").strip()
+    return value or None
+
+
 @dataclass(frozen=True)
 class Settings:
     redis_url: str
@@ -109,13 +147,19 @@ class Settings:
     aws_region: str
     public_bucket: str
     private_bucket: str
+    s3_proxy_urls: tuple[str | None, ...] = (None,)
+    s3_direct_fallback: bool = True
+    local_intermediate_cache_dir: str | None = None
+    local_intermediate_cache_ttl: int = 3600
 
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
+    outbound_http_proxy = _optional_http_url("OUTBOUND_HTTP_PROXY")
+    s3_direct_fallback = _bool("S3_DIRECT_FALLBACK", True)
     return Settings(
         redis_url=_required("REDIS_URL"),
-        outbound_http_proxy=_optional_http_url("OUTBOUND_HTTP_PROXY"),
+        outbound_http_proxy=outbound_http_proxy,
         result_queue_key=os.getenv(
             "GENERATE_RESULT_QUEUE_KEY", "generate_results"
         ),
@@ -219,4 +263,16 @@ def get_settings() -> Settings:
         aws_region=os.getenv("AWS_REGION", "us-east-2"),
         public_bucket=_required("AWS_BUCKET_NAME"),
         private_bucket=_required("AWS_PRIVATE_BUCKET_NAME"),
+        s3_proxy_urls=_optional_s3_routes(
+            "S3_PROXY_URLS",
+            fallback_proxy=outbound_http_proxy,
+            direct_fallback=s3_direct_fallback,
+        ),
+        s3_direct_fallback=s3_direct_fallback,
+        local_intermediate_cache_dir=_optional_path_str(
+            "LOCAL_INTERMEDIATE_CACHE_DIR"
+        ),
+        local_intermediate_cache_ttl=_positive_int(
+            "LOCAL_INTERMEDIATE_CACHE_TTL_SECONDS", 3600
+        ),
     )

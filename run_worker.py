@@ -1,3 +1,4 @@
+import logging
 import sys
 
 from redis import Redis
@@ -7,7 +8,21 @@ from config import get_settings
 from recovery import RecoveringWorker
 
 
+def configure_job_logging() -> None:
+    """Ensure rq.job structured timing logs (timed_step) emit to stdout."""
+    job_logger = logging.getLogger("rq.job")
+    job_logger.setLevel(logging.INFO)
+    if not job_logger.handlers:
+        handler = logging.StreamHandler(sys.stdout)
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s %(message)s", datefmt="%H:%M:%S")
+        )
+        job_logger.addHandler(handler)
+    job_logger.propagate = False
+
+
 def main() -> None:
+    configure_job_logging()
     settings = get_settings()
     requested = (
         sys.argv[1:]

@@ -36,6 +36,7 @@ from provider import (
     VIOLATION_ERROR_MESSAGE,
 )
 from storage import ObjectStorage
+from intermediate_cache import write_intermediate_cache
 from queue_priority import effective_queue_prefix
 from task_group import (
     DEFAULT_STAGE2_QUEUE_BASE,
@@ -396,6 +397,7 @@ def provider_client(provider_model: str) -> RealToRenderProvider:
 @lru_cache(maxsize=1)
 def object_storage() -> ObjectStorage:
     settings = get_settings()
+    s3_proxy_urls = getattr(settings, "s3_proxy_urls", None)
     return ObjectStorage(
         access_key_id=settings.aws_access_key_id,
         secret_access_key=settings.aws_secret_access_key,
@@ -403,6 +405,8 @@ def object_storage() -> ObjectStorage:
         public_bucket=settings.public_bucket,
         private_bucket=settings.private_bucket,
         proxy_url=settings.outbound_http_proxy,
+        proxy_urls=s3_proxy_urls,
+        direct_fallback=getattr(settings, "s3_direct_fallback", True),
     )
 
 
@@ -1188,8 +1192,11 @@ def _submit_provider_attempt(
             log_id,
             storage_scope="public" if is_public else "private",
         ) as timing:
-            source_content = object_storage().download(source, is_public)
+            storage = object_storage()
+            source_content = storage.download(source, is_public)
             timing["size_mb"] = size_mb(len(source_content))
+            if getattr(storage, "last_route", None):
+                timing["s3_route"] = storage.last_route
 
         with timed_step(
             "prepare_api_request",
@@ -1673,12 +1680,26 @@ def _run_task_group(
                 log_id,
                 storage_scope="public" if is_public else "private",
                 size_mb=size_mb(len(normalized_png)),
-            ):
-                object_storage().upload_png(
+            ) as timing:
+                storage = object_storage()
+                storage.upload_png(
                     candidate_key,
                     normalized_png,
                     is_public,
                 )
+                if getattr(storage, "last_route", None):
+                    timing["s3_route"] = storage.last_route
+                cached_path = write_intermediate_cache(
+                    getattr(settings, "local_intermediate_cache_dir", None),
+                    candidate_key,
+                    is_public,
+                    normalized_png,
+                    ttl_seconds=getattr(
+                        settings, "local_intermediate_cache_ttl", 3600
+                    ),
+                )
+                if cached_path is not None:
+                    timing["local_cache_written"] = True
         except Exception as exc:
             traceback.print_exc()
             delay, state = _record_stage_retry(
