@@ -2,6 +2,7 @@ import json
 import logging
 import time
 import traceback
+import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -14,7 +15,7 @@ from typing import Iterator
 import requests
 from redis import Redis
 from redis.exceptions import LockNotOwnedError, RedisError
-from rq import Queue, Retry
+from rq import Queue, Retry, get_current_job
 from rq.exceptions import NoSuchJobError
 from rq.job import Callback, Job
 
@@ -43,6 +44,7 @@ from task_group import (
     get_render_to_uv_done,
     is_generation_cancelled,
     make_render_to_uv_job_id,
+    stage_task_lock_key,
 )
 
 
@@ -75,6 +77,59 @@ def _extend_stage_lock() -> None:
         logger.debug("Failed to extend stage task lock: %s", exc)
 
 
+def _stage_task_lock_token() -> str:
+    current_job = get_current_job()
+    worker_name = (
+        getattr(current_job, "worker_name", None)
+        if current_job is not None
+        else None
+    )
+    suffix = uuid.uuid4().hex
+    if worker_name:
+        return f"{worker_name}:{suffix}"
+    return suffix
+
+
+def _front_of_queue_retry(max_retries: int, interval: int) -> Retry:
+    try:
+        return Retry(
+            max=max_retries,
+            interval=interval,
+            enqueue_at_front=True,
+        )
+    except TypeError:
+        return Retry(max=max_retries, interval=interval)
+
+
+def _mark_current_job_enqueue_at_front_on_retry() -> None:
+    """Persist front-of-queue retry flags for RQ 2.x Retry return values.
+
+    RQ 2.10's Job._handle_retry_result() schedules the retry without copying
+    Retry.enqueue_at_front onto the job hash, causing RQScheduler to re-enqueue
+    recovered jobs at the tail of the queue unless the hash flags are persisted.
+    """
+    current_job = get_current_job()
+    if current_job is None:
+        return
+    current_job.enqueue_at_front = True
+    current_job.enqueue_at_front_on_retry = True
+    try:
+        conn = getattr(current_job, "connection", None) or redis_connection()
+        conn.hset(
+            current_job.key,
+            mapping={
+                "enqueue_at_front": "1",
+                "enqueue_at_front_on_retry": "1",
+            },
+        )
+    except Exception as exc:
+        logger.warning(
+            "Failed to persist enqueue_at_front_on_retry for job %s: %s",
+            getattr(current_job, "id", "<unknown>"),
+            exc,
+        )
+
+
 @contextmanager
 def stage_task_lock(log_id: str) -> Iterator[bool]:
     """Serialize duplicate jobs so they cannot spend the same retry twice."""
@@ -83,11 +138,11 @@ def stage_task_lock(log_id: str) -> Iterator[bool]:
         return
     timeout = _stage_lock_timeout()
     lock = redis_connection().lock(
-        f"real_to_render:task_lock:{log_id}",
+        stage_task_lock_key(log_id),
         timeout=timeout,
         blocking_timeout=0,
     )
-    if not lock.acquire(blocking=False):
+    if not lock.acquire(blocking=False, token=_stage_task_lock_token()):
         yield False
         return
     task_token = _active_stage_task.set(log_id)
@@ -111,10 +166,19 @@ def serialized_stage_task(function):
         with stage_task_lock(log_id) as acquired:
             if acquired:
                 return function(log_id, *args, **kwargs)
-            # A recovered job may outlive its dead worker's lock. Keep it queued
-            # until the lock expires instead of silently marking it finished.
+            # A recovered job may outlive its dead worker's lock. Keep it at the
+            # front of the queue until the lock clears instead of sending it to
+            # the back behind waiting tasks.
+            _mark_current_job_enqueue_at_front_on_retry()
+            logger.warning(
+                "Stage lock contended for %s; scheduling front-of-queue retry",
+                log_id,
+            )
             lock_lifetime = _stage_lock_timeout()
-            return Retry(max=lock_lifetime // 5 + 2, interval=5)
+            return _front_of_queue_retry(
+                max_retries=lock_lifetime // 5 + 2,
+                interval=5,
+            )
     return wrapped
 
 

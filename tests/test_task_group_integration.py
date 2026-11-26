@@ -22,6 +22,8 @@ import task_group
 import tasks
 from test_tasks import MODEL_VERSION, PIPELINE_PAYLOAD, SucceededProvider
 
+_REAL_STAGE_TASK_LOCK = tasks.stage_task_lock
+
 
 @pytest.fixture(scope="module")
 def redis_server():
@@ -494,6 +496,11 @@ def test_dead_worker_recovery_clears_group_lease(redis_conn):
         "dead-r2r-worker:token123",
         ex=120,
     )
+    redis_conn.set(
+        task_group.stage_task_lock_key("crashed-group"),
+        "dead-r2r-worker:locktoken456",
+        ex=380,
+    )
 
     recovered = recovery.recover_interrupted_jobs(
         redis_conn,
@@ -503,4 +510,143 @@ def test_dead_worker_recovery_clears_group_lease(redis_conn):
     )
     assert recovered == 1
     assert redis_conn.get(task_group.DEFAULT_GROUP_LEASE_KEY) is None
+    assert redis_conn.get(task_group.stage_task_lock_key("crashed-group")) is None
     assert redis_conn.lrange("rq:queue:queue_real_to_render", 0, -1) == [job.id.encode()]
+
+
+def test_dead_worker_recovery_does_not_clear_other_workers_task_lock(redis_conn):
+    job = _enqueue_stage1(redis_conn, "other-lock-group")
+    redis_conn.lpop("rq:queue:queue_real_to_render")
+    redis_conn.hset(
+        job.key,
+        mapping={"status": JobStatus.STARTED.value, "worker_name": "dead-r2r-worker"},
+    )
+    wip_key = Queue("queue_real_to_render", connection=redis_conn).started_job_registry.key
+    redis_conn.zadd(wip_key, {f"{job.id}:exec-dead": time.time() + 300})
+    redis_conn.set(
+        task_group.stage_task_lock_key("other-lock-group"),
+        "live-other-worker:locktoken999",
+        ex=380,
+    )
+
+    recovered = recovery.recover_interrupted_jobs(
+        redis_conn,
+        [Queue("queue_real_to_render", connection=redis_conn)],
+        orphan_grace_seconds=75,
+        group_lease_key=task_group.DEFAULT_GROUP_LEASE_KEY,
+    )
+    assert recovered == 1
+    assert (
+        redis_conn.get(task_group.stage_task_lock_key("other-lock-group"))
+        == b"live-other-worker:locktoken999"
+    )
+
+
+def test_real_stage_task_lock_tags_worker_name_and_recovers_immediately(
+    redis_conn, monkeypatch
+):
+    """A worker-tagged task lock left behind by a crash is cleared on recovery."""
+    # Restore real stage_task_lock (conftest replaces it with an autouse mock).
+    monkeypatch.setattr(tasks, "stage_task_lock", _REAL_STAGE_TASK_LOCK)
+    monkeypatch.setattr(tasks, "redis_connection", lambda: redis_conn)
+    monkeypatch.setattr(
+        tasks,
+        "get_settings",
+        lambda: SimpleNamespace(job_timeout=320, group_lease_ttl=120),
+    )
+    fake_dead_job = SimpleNamespace(worker_name="dead-r2r-worker")
+    monkeypatch.setattr(tasks, "get_current_job", lambda: fake_dead_job)
+
+    # Acquire lock as dead-r2r-worker and simulate sudden process crash (no release).
+    lock_key = task_group.stage_task_lock_key("crash-tag-1")
+    token = tasks._stage_task_lock_token()
+    assert token.startswith("dead-r2r-worker:")
+    lock = redis_conn.lock(lock_key, timeout=380, blocking_timeout=0)
+    assert lock.acquire(blocking=False, token=token) is True
+    assert redis_conn.get(lock_key).decode().startswith("dead-r2r-worker:")
+
+    # Recovery of the crashed job must release the dead worker's lock.
+    job = _enqueue_stage1(redis_conn, "crash-tag-1")
+    redis_conn.lpop("rq:queue:queue_real_to_render")
+    redis_conn.hset(
+        job.key,
+        mapping={"status": JobStatus.STARTED.value, "worker_name": "dead-r2r-worker"},
+    )
+    wip_key = Queue("queue_real_to_render", connection=redis_conn).started_job_registry.key
+    redis_conn.zadd(wip_key, {f"{job.id}:exec-crash": time.time() + 300})
+
+    recovered = recovery.recover_interrupted_jobs(
+        redis_conn,
+        [Queue("queue_real_to_render", connection=redis_conn)],
+        orphan_grace_seconds=75,
+        group_lease_key=task_group.DEFAULT_GROUP_LEASE_KEY,
+    )
+    assert recovered == 1
+    assert redis_conn.get(lock_key) is None
+
+    # New worker immediately acquires stage_task_lock without contention.
+    monkeypatch.setattr(
+        tasks, "get_current_job", lambda: SimpleNamespace(worker_name="new-r2r-worker")
+    )
+    with tasks.stage_task_lock("crash-tag-1") as acquired:
+        assert acquired is True
+        assert redis_conn.get(lock_key).decode().startswith("new-r2r-worker:")
+    assert redis_conn.get(lock_key) is None
+
+
+def test_contended_lock_retry_requeues_at_front_in_rq_scheduler(
+    redis_conn, monkeypatch
+):
+    """Even if a job hits a contended lock and returns Retry, RQScheduler puts it at queue front."""
+    from contextlib import nullcontext
+    from rq.scheduler import RQScheduler
+
+    # Enqueue target job followed by two waiting jobs behind it.
+    job_target = _enqueue_stage1(redis_conn, "retry-front")
+    job_behind_1 = _enqueue_stage1(redis_conn, "behind-1")
+    job_behind_2 = _enqueue_stage1(redis_conn, "behind-2")
+
+    queue = Queue("queue_real_to_render", connection=redis_conn)
+    worker = _make_worker(redis_conn, name="retry-worker")
+
+    monkeypatch.setattr(tasks, "stage_task_lock", lambda log_id: nullcontext(False))
+    monkeypatch.setattr(
+        tasks,
+        "get_settings",
+        lambda: SimpleNamespace(job_timeout=320, group_lease_ttl=120),
+    )
+
+    dequeued = worker.dequeue_job_and_maintain_ttl(timeout=None)
+    assert dequeued is not None
+    job, dequeued_queue = dequeued
+    assert job.id == job_target.id
+
+    # Execute the job synchronously via RQ's perform_job (exact production retry path).
+    worker.prepare_job_execution(job)
+    worker.perform_job(job, dequeued_queue)
+    worker._release_active_group_lease()
+
+    # Verify front-of-queue retry flags were persisted onto the Redis job hash.
+    assert redis_conn.hget(job.key, "enqueue_at_front") == b"1"
+    assert redis_conn.hget(job.key, "enqueue_at_front_on_retry") == b"1"
+
+    sched_key = queue.scheduled_job_registry.key
+    if redis_conn.zscore(sched_key, job.id) is None:
+        # Older RQ (<2.10) requeues immediately rather than scheduling; simulate
+        # the scheduled retry path explicitly so scheduler ordering is always tested.
+        redis_conn.lrem("rq:queue:queue_real_to_render", 0, job.id)
+        redis_conn.zadd(sched_key, {job.id: time.time() - 1})
+    else:
+        # RQ 2.10+: fast-forward scheduled timestamp into the past.
+        redis_conn.zadd(sched_key, {job.id: time.time() - 1})
+
+    scheduler = RQScheduler([queue], connection=redis_conn)
+    scheduler._scheduled_job_registries = [queue.scheduled_job_registry]
+    scheduler.enqueue_scheduled_jobs()
+
+    # The retried job MUST be back at index 0 (front), ahead of behind-1 and behind-2!
+    assert redis_conn.lrange("rq:queue:queue_real_to_render", 0, -1) == [
+        job_target.id.encode(),
+        job_behind_1.id.encode(),
+        job_behind_2.id.encode(),
+    ]

@@ -136,3 +136,38 @@ def test_requeue_interrupted_job_removes_execution_and_resets_job(monkeypatch):
     assert job._exc_info == ""
     assert job._cached_result is None
     assert connection.pipeline_value.executed is True
+
+
+def test_recovering_worker_tolerates_transient_redis_errors_in_monitor_hooks(monkeypatch):
+    import redis
+
+    class FailingConnection:
+        def hset(self, *args, **kwargs):
+            raise redis.exceptions.ConnectionError("Connection refused")
+
+    worker = object.__new__(recovery.RecoveringWorker)
+    worker.name = "test-worker"
+    worker.connection = FailingConnection()
+    worker.log = recovery.logger
+    worker._active_group_lease_token = "test-worker:tok"
+    worker.group_lease_key = "skin_generation:active_group"
+    worker.group_lease_ttl = 120
+
+    # Must not raise when Redis tunnel briefly disconnects during monitor_work_horse.
+    worker.set_current_job_working_time(0)
+
+    monkeypatch.setattr(
+        recovery.Worker,
+        "maintain_heartbeats",
+        lambda self, job: (_ for _ in ()).throw(
+            redis.exceptions.ConnectionError("Connection refused")
+        ),
+    )
+    monkeypatch.setattr(
+        recovery,
+        "renew_group_lease",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            redis.exceptions.ConnectionError("Connection refused")
+        ),
+    )
+    worker.maintain_heartbeats(SimpleNamespace(id="job-1"))

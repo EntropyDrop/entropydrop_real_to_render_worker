@@ -1270,6 +1270,8 @@ def test_contended_stage_lock_keeps_recovered_job_queued(monkeypatch):
     result = tasks.submit_real_to_render("locked", True, "source.png")
     assert isinstance(result, tasks.Retry)
     assert result.max * result.intervals[0] > 380
+    if hasattr(result, "enqueue_at_front"):
+        assert result.enqueue_at_front is True
 
 
 @pytest.mark.parametrize("status,error,retries", [

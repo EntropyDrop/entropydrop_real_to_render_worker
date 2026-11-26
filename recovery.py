@@ -17,6 +17,7 @@ from task_group import (
     DEFAULT_STAGE2_QUEUE_BASE,
     acquire_group_lease,
     force_release_group_lease_for_worker,
+    force_release_task_lock_for_worker,
     release_group_lease,
     renew_group_lease,
     stage2_has_pending_work,
@@ -79,6 +80,23 @@ def worker_owns_job(
     return (
         current_time - heartbeat_at
     ).total_seconds() <= orphan_grace_seconds
+
+
+def _extract_stage1_log_id(job: Job) -> str | None:
+    try:
+        if job.args:
+            return str(job.args[0])
+    except Exception:
+        pass
+    job_id = getattr(job, "id", "") or ""
+    for suffix in ("_real_to_render_resume", "_real_to_render"):
+        if job_id.startswith("generation_") and job_id.endswith(suffix):
+            return job_id[len("generation_") : -len(suffix)]
+    if job_id.startswith("real_to_render_poll_"):
+        body = job_id[len("real_to_render_poll_") :]
+        if "_" in body:
+            return body.rsplit("_", 1)[0]
+    return None
 
 
 def requeue_interrupted_job(
@@ -152,6 +170,21 @@ def recover_interrupted_jobs(
                 ):
                     continue
                 dead_worker_name = getattr(job, "worker_name", None)
+                log_id = _extract_stage1_log_id(job)
+                if dead_worker_name and log_id:
+                    try:
+                        force_release_task_lock_for_worker(
+                            connection,
+                            log_id,
+                            dead_worker_name,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to release stage task lock for %s (dead worker %s): %s",
+                            log_id,
+                            dead_worker_name,
+                            exc,
+                        )
                 requeue_interrupted_job(
                     connection,
                     queue,
@@ -457,8 +490,44 @@ class RecoveringWorker(Worker):
         finally:
             self._release_active_group_lease()
 
+    def set_current_job_working_time(
+        self,
+        current_job_working_time: float,
+        pipeline=None,
+    ):
+        if pipeline is not None:
+            return super().set_current_job_working_time(
+                current_job_working_time,
+                pipeline=pipeline,
+            )
+        try:
+            return super().set_current_job_working_time(
+                current_job_working_time,
+                pipeline=None,
+            )
+        except (
+            redis.exceptions.ConnectionError,
+            redis.exceptions.TimeoutError,
+        ) as exc:
+            self.log.warning(
+                "Worker %s: transient Redis error updating current_job_working_time: %s",
+                self.name,
+                exc,
+            )
+
     def maintain_heartbeats(self, job: Job):
-        super().maintain_heartbeats(job)
+        try:
+            super().maintain_heartbeats(job)
+        except (
+            redis.exceptions.ConnectionError,
+            redis.exceptions.TimeoutError,
+        ) as exc:
+            self.log.warning(
+                "Worker %s: transient Redis error maintaining heartbeats for %s: %s",
+                self.name,
+                job.id,
+                exc,
+            )
         if self._active_group_lease_token:
             try:
                 renew_group_lease(

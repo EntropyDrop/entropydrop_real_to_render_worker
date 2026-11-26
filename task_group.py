@@ -26,6 +26,7 @@ logger = logging.getLogger("rq.worker")
 
 CANCELLATION_KEY_PREFIX = "generation:cancelled:"
 RENDER_TO_UV_DONE_KEY_PREFIX = "generation:render_to_uv:done:"
+TASK_LOCK_KEY_PREFIX = "real_to_render:task_lock:"
 DEFAULT_GROUP_LEASE_KEY = "skin_generation:active_group"
 DEFAULT_STAGE2_QUEUE_BASE = "queue_render_to_uv"
 RENDER_TO_UV_TERMINAL_JOB_STATUSES = frozenset(
@@ -65,6 +66,10 @@ def generation_cancellation_key(log_id: str) -> str:
 
 def render_to_uv_done_key(log_id: str) -> str:
     return f"{RENDER_TO_UV_DONE_KEY_PREFIX}{log_id}"
+
+
+def stage_task_lock_key(log_id: str) -> str:
+    return f"{TASK_LOCK_KEY_PREFIX}{log_id}"
 
 
 def stage2_queue_names(
@@ -148,6 +153,23 @@ def force_release_group_lease_for_worker(
             FORCE_RELEASE_WORKER_LEASE_SCRIPT,
             1,
             lease_key,
+            f"{worker_name}:",
+        )
+    )
+
+
+def force_release_task_lock_for_worker(
+    connection: Redis,
+    log_id: str,
+    worker_name: str,
+) -> bool:
+    if not log_id or not worker_name:
+        return False
+    return bool(
+        connection.eval(
+            FORCE_RELEASE_WORKER_LEASE_SCRIPT,
+            1,
+            stage_task_lock_key(log_id),
             f"{worker_name}:",
         )
     )
