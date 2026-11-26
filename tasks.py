@@ -13,6 +13,7 @@ from typing import Iterator
 
 import requests
 from redis import Redis
+from redis.exceptions import LockNotOwnedError, RedisError
 from rq import Queue, Retry
 from rq.exceptions import NoSuchJobError
 from rq.job import Callback, Job
@@ -35,6 +36,14 @@ from provider import (
 )
 from storage import ObjectStorage
 from queue_priority import effective_queue_prefix
+from task_group import (
+    DEFAULT_STAGE2_QUEUE_BASE,
+    check_render_to_uv_status,
+    clear_render_to_uv_done,
+    get_render_to_uv_done,
+    is_generation_cancelled,
+    make_render_to_uv_job_id,
+)
 
 
 STAGE = "real_to_render"
@@ -42,8 +51,28 @@ MAX_AUTOMATIC_RETRIES = 3
 UNKNOWN_ERROR_MESSAGE = "The request failed for an unknown reason."
 REFUNDED_CREDITS_MESSAGE = "Your credits have been refunded. Please try again."
 BYTES_PER_MB = 1024 * 1024
+TERMINAL_GROUP_STATUSES = frozenset({"failed", "completed", "cancelled"})
 logger = logging.getLogger("rq.job")
 _active_stage_task = ContextVar("active_stage_task", default=None)
+_active_stage_lock = ContextVar("active_stage_lock", default=None)
+_active_stage_lock_timeout = ContextVar("active_stage_lock_timeout", default=380)
+
+
+def _stage_lock_timeout() -> int:
+    settings = get_settings()
+    base_timeout = getattr(settings, "job_timeout", 320) + 60
+    lease_ttl = getattr(settings, "group_lease_ttl", 120)
+    return max(base_timeout, lease_ttl * 2)
+
+
+def _extend_stage_lock() -> None:
+    lock = _active_stage_lock.get()
+    if lock is None:
+        return
+    try:
+        lock.extend(_active_stage_lock_timeout.get(), replace_ttl=True)
+    except Exception as exc:
+        logger.debug("Failed to extend stage task lock: %s", exc)
 
 
 @contextmanager
@@ -52,20 +81,28 @@ def stage_task_lock(log_id: str) -> Iterator[bool]:
     if _active_stage_task.get() == log_id:
         yield True
         return
+    timeout = _stage_lock_timeout()
     lock = redis_connection().lock(
         f"real_to_render:task_lock:{log_id}",
-        timeout=getattr(get_settings(), "job_timeout", 320) + 60,
+        timeout=timeout,
         blocking_timeout=0,
     )
     if not lock.acquire(blocking=False):
         yield False
         return
-    token = _active_stage_task.set(log_id)
+    task_token = _active_stage_task.set(log_id)
+    lock_token = _active_stage_lock.set(lock)
+    timeout_token = _active_stage_lock_timeout.set(timeout)
     try:
         yield True
     finally:
-        _active_stage_task.reset(token)
-        lock.release()
+        _active_stage_lock_timeout.reset(timeout_token)
+        _active_stage_lock.reset(lock_token)
+        _active_stage_task.reset(task_token)
+        try:
+            lock.release()
+        except (LockNotOwnedError, RedisError):
+            pass
 
 
 def serialized_stage_task(function):
@@ -76,7 +113,7 @@ def serialized_stage_task(function):
                 return function(log_id, *args, **kwargs)
             # A recovered job may outlive its dead worker's lock. Keep it queued
             # until the lock expires instead of silently marking it finished.
-            lock_lifetime = getattr(get_settings(), "job_timeout", 320) + 60
+            lock_lifetime = _stage_lock_timeout()
             return Retry(max=lock_lifetime // 5 + 2, interval=5)
     return wrapped
 
@@ -309,6 +346,41 @@ def state_key(log_id: str) -> str:
     return f"real_to_render:state:{log_id}"
 
 
+def is_task_cancelled(log_id: str) -> bool:
+    try:
+        return is_generation_cancelled(redis_connection(), log_id)
+    except Exception as exc:
+        logger.warning(
+            "Failed to check cancellation state for %s: %s", log_id, exc
+        )
+        return False
+
+
+def cancel_stage(log_id: str) -> None:
+    logger.info("Skipping cancelled skin generation task group %s", log_id)
+    save_state(
+        log_id,
+        terminal_status="cancelled",
+        recovery_phase="cancelled",
+        finished_at=time.time(),
+    )
+
+
+def _sleep_cancellable(log_id: str, seconds: float) -> bool:
+    """Sleep up to `seconds` in short slices; return False if cancelled."""
+    if seconds <= 0:
+        return not is_task_cancelled(log_id)
+    deadline = time.monotonic() + seconds
+    while True:
+        if is_task_cancelled(log_id):
+            return False
+        _extend_stage_lock()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return True
+        time.sleep(min(1.0, remaining))
+
+
 def report_status(log_id: str, status: str, **fields) -> None:
     settings = get_settings()
     connection = redis_connection()
@@ -477,6 +549,7 @@ def schedule_poll(
             (2, 5, 15, 30, 60),
         )
     )
+    job_timeout = getattr(settings, "group_job_timeout", settings.job_timeout)
     return queue.enqueue_in(
         timedelta(
             seconds=(
@@ -497,7 +570,7 @@ def schedule_poll(
             pipeline.to_payload(),
         ),
         job_id=job_id,
-        job_timeout=settings.job_timeout,
+        job_timeout=job_timeout,
         retry=Retry(
             max=getattr(settings, "poll_job_retry_max", 5),
             interval=retry_intervals,
@@ -584,6 +657,96 @@ def schedule_saved_retry(
     )
 
 
+def _record_stage_retry(
+    *,
+    log_id: str,
+    provider_task_id: str,
+    poll_number: int,
+    phase: str,
+    error: Exception | str,
+    state: dict[str, str] | None = None,
+    backend_status: str = "processing",
+    image_to_skin_edited_result: str | None = None,
+    restart_provider: bool = False,
+    failure_reason: str | None = None,
+) -> tuple[int | None, dict[str, str]]:
+    """Consume one retry from the shared 3-retry budget and persist backoff.
+
+    Returns `(delay_seconds, updated_state)` when another attempt should run,
+    or `(None, state)` after reporting terminal failure.
+    """
+    settings = get_settings()
+    state = dict(state or load_state(log_id))
+    retry_count = _state_int(state, "retry_count")
+    if (
+        (not restart_provider and not is_network_error(error))
+        or retry_count >= MAX_AUTOMATIC_RETRIES
+        or (restart_provider and not state.get("source"))
+    ):
+        fail_stage(
+            log_id,
+            error,
+            provider_task_id=provider_task_id,
+            failure_reason=failure_reason or phase,
+        )
+        return None, state
+    retry_count += 1
+    attempt_key = f"{phase}_attempts"
+    attempt = _state_int(state, attempt_key) + 1
+    intervals = getattr(
+        settings,
+        "recovery_retry_intervals",
+        (2, 5, 15, 30, 60),
+    )
+    delay = intervals[min(retry_count - 1, len(intervals) - 1)]
+    message = str(error)
+    next_poll_number = max(poll_number, _state_int(state, "poll_number")) + 1
+    reset_fields: dict[str, object] = {}
+    if restart_provider:
+        # A new generation must never reuse a rejected image or its URL/deadline.
+        reset_fields = dict(
+            submission_state="retry_pending",
+            provider_task_id="",
+            provider_status="",
+            result_url="",
+            result_deadline="",
+            result_url_obtained_at="",
+            intermediate_key="",
+            soft_timeout_at="",
+            progress=0,
+        )
+        provider_task_id = ""
+    next_retry_at = time.time() + delay
+    updates = dict(
+        recovery_phase=phase,
+        retry_count=retry_count,
+        retry_poll_number=next_poll_number,
+        **reset_fields,
+        **{
+            attempt_key: attempt,
+            "last_error": message,
+            "last_error_type": type(error).__name__,
+            "next_retry_at": next_retry_at,
+        },
+    )
+    save_state(log_id, **updates)
+    for k, v in updates.items():
+        state[k] = str(v)
+    report_status(
+        log_id,
+        backend_status,
+        provider_task_id=provider_task_id,
+        image_to_skin_edited_result=image_to_skin_edited_result,
+        retrying=True,
+        error_origin=phase,
+        retry_attempt=retry_count,
+        next_retry_seconds=delay,
+        error_msg="",
+        provider_submission_state="not_started" if restart_provider else "accepted",
+    )
+    return delay, state
+
+
 def schedule_stage_recovery(
     *,
     log_id: str,
@@ -601,113 +764,52 @@ def schedule_stage_recovery(
     restart_provider: bool = False,
     failure_reason: str | None = None,
 ) -> Job | None:
-    """Share a maximum of three retries across generation and network failures."""
-    settings = get_settings()
-    state = state or load_state(log_id)
-    retry_count = _state_int(state, "retry_count")
-    if (
-        (not restart_provider and not is_network_error(error))
-        or retry_count >= MAX_AUTOMATIC_RETRIES
-        or (restart_provider and not state.get("source"))
-    ):
-        fail_stage(
-            log_id,
-            error,
-            provider_task_id=provider_task_id,
-            failure_reason=failure_reason or phase,
-        )
-        return None
-    retry_count += 1
-    attempt_key = f"{phase}_attempts"
-    attempt = _state_int(state, attempt_key) + 1
-    intervals = getattr(
-        settings,
-        "recovery_retry_intervals",
-        (2, 5, 15, 30, 60),
-    )
-    delay = intervals[min(retry_count - 1, len(intervals) - 1)]
-    message = str(error)
-    next_poll_number = max(poll_number, _state_int(state, "poll_number")) + 1
-    reset_fields = {}
-    if restart_provider:
-        # A new generation must never reuse a rejected image or its URL/deadline.
-        reset_fields = dict(
-            submission_state="retry_pending",
-            provider_task_id="",
-            provider_status="",
-            result_url="",
-            result_deadline="",
-            result_url_obtained_at="",
-            intermediate_key="",
-            soft_timeout_at="",
-            progress=0,
-        )
-        provider_task_id = ""
-    save_state(
-        log_id,
-        recovery_phase=phase,
-        retry_count=retry_count,
-        retry_poll_number=next_poll_number,
-        **reset_fields,
-        **{
-            attempt_key: attempt,
-            "last_error": message,
-            "last_error_type": type(error).__name__,
-            "next_retry_at": time.time() + delay,
-        },
-    )
-    report_status(
-        log_id,
-        backend_status,
+    """Persist a retry and schedule an RQ continuation job (used by failure callbacks)."""
+    delay, updated_state = _record_stage_retry(
+        log_id=log_id,
         provider_task_id=provider_task_id,
+        poll_number=poll_number,
+        phase=phase,
+        error=error,
+        state=state,
+        backend_status=backend_status,
         image_to_skin_edited_result=image_to_skin_edited_result,
-        retrying=True,
-        error_origin=phase,
-        retry_attempt=retry_count,
-        next_retry_seconds=delay,
-        error_msg="",
-        provider_submission_state="not_started" if restart_provider else "accepted",
+        restart_provider=restart_provider,
+        failure_reason=failure_reason,
     )
+    if delay is None:
+        return None
     return schedule_poll(
         log_id=log_id,
         is_public=is_public,
-        provider_task_id=provider_task_id,
+        provider_task_id="" if restart_provider else provider_task_id,
         submitted_at=submitted_at,
         queue_prefix=queue_prefix,
-        poll_number=next_poll_number,
-        model_version=state.get("model_version"),
+        poll_number=_state_int(updated_state, "retry_poll_number"),
+        model_version=updated_state.get("model_version"),
         pipeline=pipeline,
         delay_seconds=delay,
     )
 
 
-def handle_provider_failure(
+def _handle_provider_failure_in_group(
     status: ProviderStatus,
     *,
     log_id: str,
-    is_public: bool,
-    submitted_at: float,
-    queue_prefix: str,
     poll_number: int,
-    pipeline: SkinPipelineParams,
     state: dict[str, str],
-) -> None:
+) -> tuple[int | None, dict[str, str]]:
     if status.status == "failed" and (status.error or "").strip().lower() == "generate failed":
-        schedule_stage_recovery(
+        return _record_stage_retry(
             log_id=log_id,
-            is_public=is_public,
             provider_task_id=status.task_id,
-            submitted_at=submitted_at,
-            queue_prefix=queue_prefix,
             poll_number=poll_number,
             phase="provider_generation",
             error=status.error,
-            pipeline=pipeline,
             state=state,
             restart_provider=True,
             failure_reason="generate_failed",
         )
-        return
     fail_stage(
         log_id,
         VIOLATION_ERROR_MESSAGE if status.status == "violation" else (
@@ -718,6 +820,7 @@ def handle_provider_failure(
             status.failure_reason or "unknown"
         ),
     )
+    return None, state
 
 
 def real_to_render_job_failure(
@@ -742,7 +845,18 @@ def real_to_render_job_failure(
         else raw_task_id
     )
     state = load_state(log_id)
-    if state.get("terminal_status"):
+    if state.get("terminal_status") in TERMINAL_GROUP_STATUSES:
+        return
+    if state.get("intermediate_key") and (
+        state.get("recovery_phase") in {"waiting_render_to_uv", "complete"}
+        or state.get("terminal_status") == "handed_off"
+    ):
+        # Stage 2 already owns reporting success/failure; never fail or refund
+        # just because the stage-1 group waiter was interrupted.
+        logger.warning(
+            "Stage-1 group job for %s stopped after stage-2 handoff; leaving render_to_uv intact",
+            log_id,
+        )
         return
     if _state_int(state, "retry_poll_number") > _state_int(state, "poll_number"):
         _, pipeline = resolve_task_pipeline(
@@ -762,11 +876,16 @@ def real_to_render_job_failure(
     if getattr(job, "retries_left", 0):
         # RQ invokes failure callbacks before scheduling its infrastructure retry.
         return
-    if job.func_name == "tasks.submit_real_to_render":
+    if job.func_name in {
+        "tasks.submit_real_to_render",
+        "tasks.resume_real_to_render",
+    }:
         queue_prefix = job.args[4] if len(job.args) > 4 else ""
+        model_version_idx = 5 if job.func_name == "tasks.submit_real_to_render" else 6
+        pipeline_idx = 6 if job.func_name == "tasks.submit_real_to_render" else 7
         model_version = (
-            job.args[5]
-            if len(job.args) > 5
+            job.args[model_version_idx]
+            if len(job.args) > model_version_idx
             else state.get("model_version")
         )
         if provider_task_id:
@@ -774,7 +893,7 @@ def real_to_render_job_failure(
                 model_version, pipeline = resolve_task_pipeline(
                     model_version,
                     state.get("model_version"),
-                    job.args[6] if len(job.args) > 6 else None,
+                    job.args[pipeline_idx] if len(job.args) > pipeline_idx else None,
                     state.get("pipeline_json"),
                 )
             except ValueError as exc:
@@ -845,122 +964,161 @@ def real_to_render_job_stopped(job: Job, connection: Redis) -> None:
     )
 
 
-@serialized_stage_task
-def submit_real_to_render(
+def enqueue_render_to_uv_once(
+    log_id: str,
+    is_public: bool,
+    intermediate_key: str,
+    queue_prefix: str,
+    model_version: str,
+    dense_uv_checkpoint_file: str,
+    DMR_mappings_dir: str,
+) -> Job:
+    settings = get_settings()
+    connection = redis_connection()
+    queue_prefix = effective_queue_prefix(connection, log_id, queue_prefix)
+    job_id = make_render_to_uv_job_id(log_id)
+    try:
+        return Job.fetch(job_id, connection=connection)
+    except NoSuchJobError:
+        pass
+
+    try:
+        clear_render_to_uv_done(connection, log_id)
+    except Exception as exc:
+        logger.debug("Failed to clear stale render_to_uv done marker for %s: %s", log_id, exc)
+
+    stage2_base = getattr(settings, "stage2_queue_base", DEFAULT_STAGE2_QUEUE_BASE)
+    queue = Queue(
+        queue_name(queue_prefix, stage2_base),
+        connection=connection,
+    )
+    return queue.enqueue(
+        settings.render_to_uv_task,
+        args=(
+            log_id,
+            is_public,
+            intermediate_key,
+            "image/png",
+            model_version,
+            dense_uv_checkpoint_file,
+            DMR_mappings_dir,
+        ),
+        job_id=job_id,
+        job_timeout=settings.render_to_uv_job_timeout,
+        retry=Retry(
+            max=settings.render_to_uv_retry_max,
+            interval=list(settings.render_to_uv_retry_intervals),
+        ),
+        result_ttl=60,
+        failure_ttl=86400,
+    )
+
+
+def wait_for_render_to_uv(log_id: str) -> str:
+    """Block the current task group until stage-2 UV parsing finishes.
+
+    Returns the terminal reason (`done:success`, `done:failed`, `done:cancelled`,
+    `job_finished`, `job_failed`, `job_canceled`, `job_stopped`, `job_missing`,
+    `cancelled`, `started_stale`, or `wait_timeout`).
+    """
+    settings = get_settings()
+    wait_timeout = getattr(settings, "stage2_wait_timeout", 1800)
+    poll_interval = getattr(settings, "stage2_poll_interval", 1.0)
+    stage2_queue_base = getattr(
+        settings, "stage2_queue_base", DEFAULT_STAGE2_QUEUE_BASE
+    )
+    deadline = time.monotonic() + wait_timeout
+    stale_started_checks = 0
+
+    while True:
+        _extend_stage_lock()
+        try:
+            done, reason = check_render_to_uv_status(
+                redis_connection(),
+                log_id,
+                stage2_queue_base=stage2_queue_base,
+            )
+        except RedisError as exc:
+            logger.warning(
+                "Transient Redis error checking stage-2 status for %s: %s",
+                log_id,
+                exc,
+            )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logger.warning(
+                    "Timed out waiting for stage-2 render_to_uv for %s after %ss; leaving stage-2 intact",
+                    log_id,
+                    wait_timeout,
+                )
+                return "wait_timeout"
+            time.sleep(min(poll_interval, remaining))
+            continue
+
+        if done:
+            if reason == "started_stale":
+                stale_started_checks += 1
+                if stale_started_checks < 2:
+                    remaining = deadline - time.monotonic()
+                    if remaining > 0:
+                        time.sleep(min(poll_interval, remaining))
+                        continue
+            return reason
+
+        stale_started_checks = 0
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            logger.warning(
+                "Timed out waiting for stage-2 render_to_uv for %s after %ss; leaving stage-2 intact",
+                log_id,
+                wait_timeout,
+            )
+            return "wait_timeout"
+        time.sleep(min(poll_interval, remaining))
+
+
+def _submit_provider_attempt(
+    *,
     log_id: str,
     is_public: bool,
     source: str,
-    content_type: str = "image/png",
-    queue_prefix: str = "",
-    model_version: str | None = None,
-    pipeline: Mapping[str, object] | None = None,
-) -> None:
-    """Submit an initial/bounded retry attempt, or resume an accepted task."""
-    provider_task_id = None
-    existing_state = {}
-    try:
-        settings = get_settings()
+    content_type: str,
+    pipeline: SkinPipelineParams,
+    state: dict[str, str],
+) -> tuple[str | None, float, int | None, dict[str, str]]:
+    """Run one Stage-1 submit attempt.
 
-        existing_state = load_state(log_id)
-        try:
-            model_version, pipeline = resolve_task_pipeline(
-                model_version,
-                existing_state.get("model_version"),
-                pipeline,
-                existing_state.get("pipeline_json"),
-            )
-        except ValueError as exc:
-            report_model_error(
-                log_id,
-                exc,
-                model_version or existing_state.get("model_version"),
-            )
-            return
-        pipeline_json = json.dumps(
-            pipeline.to_payload(), ensure_ascii=False, sort_keys=True
+    Returns `(provider_task_id, submitted_at, retry_delay, updated_state)`.
+    If `provider_task_id` is None and `retry_delay` is None, the task group has
+    reached a terminal state (failed or cancelled) and must exit.
+    """
+    if is_task_cancelled(log_id):
+        cancel_stage(log_id)
+        return None, 0.0, None, state
+
+    if state.get("submission_state") in {"in_flight", "unknown"}:
+        save_state(
+            log_id,
+            submission_state="unknown",
+            recovery_phase="submit_unknown",
         )
-        if (
-            existing_state.get("model_version") != model_version
-            or existing_state.get("pipeline_json") != pipeline_json
-        ):
-            save_state(
-                log_id,
-                model_version=model_version,
-                pipeline_json=pipeline_json,
-            )
+        report_status(
+            log_id,
+            "failed",
+            provider_submission_state="unknown",
+            retrying=False,
+            requires_reconciliation=True,
+            error_origin="provider_submit_api",
+            error_msg=UNKNOWN_ERROR_MESSAGE,
+        )
+        logger.error(
+            "Refusing to resubmit uncertain provider request for %s",
+            log_id,
+        )
+        return None, 0.0, None, state
 
-        terminal_status = existing_state.get("terminal_status")
-        if terminal_status:
-            logger.info(
-                "Skipping resumed submission for %s: terminal_status=%s",
-                log_id,
-                terminal_status,
-            )
-            return
-
-        save_state(log_id, source=source, content_type=content_type)
-        existing_state = {
-            **existing_state,
-            "source": source,
-            "content_type": content_type,
-            "model_version": model_version,
-        }
-
-        provider_task_id = existing_state.get("provider_task_id")
-        if provider_task_id:
-            submitted_at = float(
-                existing_state.get("submitted_at") or time.time()
-            )
-            next_poll_number = (
-                int(existing_state.get("poll_number") or 0) + 1
-            )
-            report_status(
-                log_id,
-                "processing",
-                provider_task_id=provider_task_id,
-                provider_submission_state="accepted",
-            )
-            schedule_poll(
-                log_id=log_id,
-                is_public=is_public,
-                provider_task_id=provider_task_id,
-                submitted_at=submitted_at,
-                queue_prefix=queue_prefix,
-                poll_number=next_poll_number,
-                model_version=model_version,
-                pipeline=pipeline,
-            )
-            logger.warning(
-                "Resumed provider polling for interrupted submission %s",
-                log_id,
-            )
-            return
-
-        if existing_state.get("submission_state") in {
-            "in_flight",
-            "unknown",
-        }:
-            save_state(
-                log_id,
-                submission_state="unknown",
-                recovery_phase="submit_unknown",
-            )
-            report_status(
-                log_id,
-                "failed",
-                provider_submission_state="unknown",
-                retrying=False,
-                requires_reconciliation=True,
-                error_origin="provider_submit_api",
-                error_msg=UNKNOWN_ERROR_MESSAGE,
-            )
-            logger.error(
-                "Refusing to resubmit uncertain provider request for %s",
-                log_id,
-            )
-            return
-
-        report_status(log_id, "processing")
+    report_status(log_id, "processing")
+    try:
         with timed_step(
             "s3_download",
             log_id,
@@ -987,243 +1145,122 @@ def submit_real_to_render(
                 template_refs=template_refs
             )
             timing["image_count"] = len(references)
-
-        save_state(
-            log_id,
-            submission_state="in_flight",
-            submission_started_at=time.time(),
-        )
-        report_status(
-            log_id,
-            "processing",
-            provider_submission_state="in_flight",
-        )
-        try:
-            with timed_step("provider_submit_api", log_id) as timing:
-                provider_task_id = provider_client(
-                    pipeline.provider_model
-                ).submit(
-                    images=references,
-                    prompt=prompt,
-                    aspect_ratio=pipeline.aspect_ratio,
-                    image_size=pipeline.image_size,
-                    **({"seed": pipeline.seed} if pipeline.seed is not None else {}),
-                )
-                timing["provider_task_id"] = provider_task_id
-        except ProviderTaskFailure as exc:
-            handle_provider_failure(
-                exc.status,
-                log_id=log_id,
-                is_public=is_public,
-                submitted_at=time.time(),
-                queue_prefix=queue_prefix,
-                poll_number=_state_int(existing_state, "poll_number"),
-                pipeline=pipeline,
-                state=existing_state,
-            )
-            return
-        except Exception as exc:
-            schedule_stage_recovery(
-                log_id=log_id,
-                is_public=is_public,
-                provider_task_id="",
-                submitted_at=time.time(),
-                queue_prefix=queue_prefix,
-                poll_number=_state_int(existing_state, "poll_number"),
-                phase="provider_submit_api",
-                error=exc,
-                pipeline=pipeline,
-                state=existing_state,
-                restart_provider=is_network_error(exc),
-            )
-            return
-        submitted_at = time.time()
-        save_state(
-            log_id,
-            submission_state="accepted",
-            provider_task_id=provider_task_id,
-            submitted_at=submitted_at,
-            provider_status="running",
-            progress=0,
-            poll_number=_state_int(existing_state, "poll_number"),
-        )
-        report_status(
-            log_id,
-            "processing",
-            provider_task_id=provider_task_id,
-            provider_submission_state="accepted",
-        )
-        schedule_poll(
-            log_id=log_id,
-            is_public=is_public,
-            provider_task_id=provider_task_id,
-            submitted_at=submitted_at,
-            queue_prefix=queue_prefix,
-            poll_number=_state_int(existing_state, "poll_number") + 1,
-            model_version=model_version,
-            pipeline=pipeline,
-        )
     except Exception as exc:
         traceback.print_exc()
-        if provider_task_id:
-            raise
-        if _state_int(load_state(log_id), "retry_count") > _state_int(existing_state, "retry_count"):
-            # The callback can finish scheduling this already-counted retry.
-            raise
-        if is_network_error(exc) and isinstance(pipeline, SkinPipelineParams):
-            schedule_stage_recovery(
+        if is_network_error(exc):
+            delay, updated_state = _record_stage_retry(
                 log_id=log_id,
-                is_public=is_public,
                 provider_task_id="",
-                submitted_at=time.time(),
-                queue_prefix=queue_prefix,
-                poll_number=_state_int(existing_state, "poll_number"),
+                poll_number=_state_int(state, "poll_number"),
                 phase="source_download",
                 error=exc,
-                pipeline=pipeline,
-                state=existing_state,
+                state=state,
                 restart_provider=True,
             )
-        else:
-            fail_stage(log_id, exc, provider_task_id=provider_task_id)
+            return None, 0.0, delay, updated_state
+        fail_stage(log_id, exc)
+        return None, 0.0, None, state
 
+    if is_task_cancelled(log_id):
+        cancel_stage(log_id)
+        return None, 0.0, None, state
 
-@serialized_stage_task
-def resume_real_to_render(
-    log_id: str,
-    is_public: bool,
-    source: str,
-    content_type: str,
-    queue_prefix: str,
-    provider_task_id: str,
-    model_version: str | None = None,
-    pipeline: Mapping[str, object] | None = None,
-) -> None:
-    """Recover an accepted task or continue its already-scheduled retry."""
-    state = load_state(log_id)
-    try:
-        model_version, pipeline = resolve_task_pipeline(
-            model_version,
-            state.get("model_version"),
-            pipeline,
-            state.get("pipeline_json"),
-        )
-    except ValueError as exc:
-        report_model_error(
-            log_id,
-            exc,
-            model_version or state.get("model_version"),
-        )
-        return
-    if state.get("terminal_status"):
-        return
-    if state.get("submission_state") == "retry_pending":
-        submit_real_to_render(
-            log_id, is_public, source, content_type, queue_prefix,
-            model_version, pipeline.to_payload(),
-        )
-        return
-    provider_task_id = state.get("provider_task_id") or provider_task_id
-    submitted_at = float(state.get("submitted_at") or time.time())
-    poll_number = max(
-        _state_int(state, "poll_number") + 1,
-        int(time.time()),
-    )
     save_state(
         log_id,
-        source=source,
-        content_type=content_type,
+        submission_state="in_flight",
+        submission_started_at=time.time(),
+    )
+    report_status(
+        log_id,
+        "processing",
+        provider_submission_state="in_flight",
+    )
+    try:
+        with timed_step("provider_submit_api", log_id) as timing:
+            provider_task_id = provider_client(
+                pipeline.provider_model
+            ).submit(
+                images=references,
+                prompt=prompt,
+                aspect_ratio=pipeline.aspect_ratio,
+                image_size=pipeline.image_size,
+                **({"seed": pipeline.seed} if pipeline.seed is not None else {}),
+            )
+            timing["provider_task_id"] = provider_task_id
+    except ProviderTaskFailure as exc:
+        delay, updated_state = _handle_provider_failure_in_group(
+            exc.status,
+            log_id=log_id,
+            poll_number=_state_int(state, "poll_number"),
+            state=state,
+        )
+        return None, 0.0, delay, updated_state
+    except Exception as exc:
+        delay, updated_state = _record_stage_retry(
+            log_id=log_id,
+            provider_task_id="",
+            poll_number=_state_int(state, "poll_number"),
+            phase="provider_submit_api",
+            error=exc,
+            state=state,
+            restart_provider=is_network_error(exc),
+        )
+        return None, 0.0, delay, updated_state
+
+    submitted_at = time.time()
+    poll_number = _state_int(state, "poll_number")
+    save_state(
+        log_id,
         submission_state="accepted",
         provider_task_id=provider_task_id,
         submitted_at=submitted_at,
-        model_version=model_version,
-        pipeline_json=json.dumps(
-            pipeline.to_payload(), ensure_ascii=False, sort_keys=True
-        ),
+        provider_status="running",
+        progress=0,
+        poll_number=poll_number,
     )
+    updated_state = {
+        **state,
+        "submission_state": "accepted",
+        "provider_task_id": provider_task_id,
+        "submitted_at": str(submitted_at),
+        "provider_status": "running",
+        "progress": "0",
+        "poll_number": str(poll_number),
+    }
     report_status(
         log_id,
         "processing",
         provider_task_id=provider_task_id,
         provider_submission_state="accepted",
-        retrying=True,
-        error_origin="backend_recovery",
     )
-    schedule_poll(
-        log_id=log_id,
-        is_public=is_public,
-        provider_task_id=provider_task_id,
-        submitted_at=submitted_at,
-        queue_prefix=queue_prefix,
-        poll_number=poll_number,
-        model_version=model_version,
-        pipeline=pipeline,
-    )
+    return provider_task_id, submitted_at, None, updated_state
 
 
-def enqueue_render_to_uv_once(
+def _run_task_group(
+    *,
     log_id: str,
     is_public: bool,
-    intermediate_key: str,
+    source: str,
+    content_type: str,
     queue_prefix: str,
-    model_version: str,
-    dense_uv_checkpoint_file: str,
-    DMR_mappings_dir: str,
-) -> Job:
-    settings = get_settings()
-    connection = redis_connection()
-    queue_prefix = effective_queue_prefix(connection, log_id, queue_prefix)
-    job_id = f"generation_{log_id}_render_to_uv"
-    try:
-        return Job.fetch(job_id, connection=connection)
-    except NoSuchJobError:
-        pass
-
-    queue = Queue(
-        queue_name(queue_prefix, "queue_render_to_uv"),
-        connection=connection,
-    )
-    return queue.enqueue(
-        settings.render_to_uv_task,
-        args=(
-            log_id,
-            is_public,
-            intermediate_key,
-            "image/png",
-            model_version,
-            dense_uv_checkpoint_file,
-            DMR_mappings_dir,
-        ),
-        job_id=job_id,
-        job_timeout=settings.render_to_uv_job_timeout,
-        retry=Retry(
-            max=settings.render_to_uv_retry_max,
-            interval=list(settings.render_to_uv_retry_intervals),
-        ),
-        result_ttl=60,
-        failure_ttl=86400,
-    )
-
-
-@serialized_stage_task
-def poll_real_to_render(
-    log_id: str,
-    is_public: bool,
-    provider_task_id: str,
-    submitted_at: float,
-    queue_prefix: str = "",
-    poll_number: int = 1,
-    model_version: str | None = None,
-    pipeline: Mapping[str, object] | None = None,
+    model_version: str | None,
+    pipeline_payload: Mapping[str, object] | None,
+    resume_provider_task_id: str | None = None,
+    resume_submitted_at: float | None = None,
 ) -> None:
-    """Advance the current attempt or dispatch a scheduled generation retry."""
+    """Execute Stage 1 (real_to_render) and Stage 2 (render_to_uv) as one group.
+
+    The task does not return until both stages finish (or the task fails or is
+    cancelled), keeping strict end-to-end ordering and avoiding GPU contention
+    between FIBO2 and Dense UV.
+    """
     settings = get_settings()
     state = load_state(log_id)
     try:
-        model_version, pipeline = resolve_task_pipeline(
+        resolved_model_version, pipeline = resolve_task_pipeline(
             model_version,
             state.get("model_version"),
-            pipeline,
+            pipeline_payload,
             state.get("pipeline_json"),
         )
     except ValueError as exc:
@@ -1233,51 +1270,109 @@ def poll_real_to_render(
             model_version or state.get("model_version"),
         )
         return
+
     pipeline_json = json.dumps(
         pipeline.to_payload(), ensure_ascii=False, sort_keys=True
     )
-    if (
-        state.get("model_version") != model_version
-        or state.get("pipeline_json") != pipeline_json
-    ):
+    persisted_updates: dict[str, object] = {}
+    if state.get("model_version") != resolved_model_version:
+        persisted_updates["model_version"] = resolved_model_version
+    if state.get("pipeline_json") != pipeline_json:
+        persisted_updates["pipeline_json"] = pipeline_json
+    effective_source = source or state.get("source") or ""
+    effective_content_type = content_type or state.get("content_type") or "image/png"
+    if effective_source and state.get("source") != effective_source:
+        persisted_updates["source"] = effective_source
+    if effective_content_type and state.get("content_type") != effective_content_type:
+        persisted_updates["content_type"] = effective_content_type
+    if persisted_updates:
+        save_state(log_id, **persisted_updates)
+        for key, value in persisted_updates.items():
+            state[key] = str(value)
+
+    if state.get("terminal_status") in TERMINAL_GROUP_STATUSES:
+        logger.info(
+            "Skipping task group for %s: terminal_status=%s",
+            log_id,
+            state.get("terminal_status"),
+        )
+        return
+
+    if resume_provider_task_id and not state.get("provider_task_id") and state.get("submission_state") != "retry_pending":
+        if state.get("submitted_at"):
+            submitted_at = float(state["submitted_at"])
+        elif resume_submitted_at is not None:
+            submitted_at = float(resume_submitted_at)
+        else:
+            submitted_at = time.time()
         save_state(
             log_id,
-            model_version=model_version,
-            pipeline_json=pipeline_json,
+            submission_state="accepted",
+            provider_task_id=resume_provider_task_id,
+            submitted_at=submitted_at,
         )
-        state = {
-            **state,
-            "model_version": model_version,
-            "pipeline_json": pipeline_json,
-        }
-    if state.get("terminal_status"):
-        return
-    if poll_number < _state_int(state, "retry_poll_number"):
-        if _state_int(state, "poll_number") < _state_int(state, "retry_poll_number"):
-            schedule_saved_retry(
-                log_id, is_public, provider_task_id, submitted_at,
-                queue_prefix, state, pipeline,
+        state["submission_state"] = "accepted"
+        state["provider_task_id"] = resume_provider_task_id
+        state["submitted_at"] = str(submitted_at)
+
+    # --- Stage 1: real_to_render (submit -> poll -> download -> validate -> upload) ---
+    intermediate_key = state.get("intermediate_key") or ""
+    while not intermediate_key:
+        if is_task_cancelled(log_id):
+            cancel_stage(log_id)
+            return
+
+        _extend_stage_lock()
+        state = load_state(log_id)
+        if state.get("terminal_status") in TERMINAL_GROUP_STATUSES:
+            return
+        if state.get("intermediate_key"):
+            intermediate_key = state["intermediate_key"]
+            break
+
+        provider_task_id = state.get("provider_task_id") or ""
+        if not provider_task_id or state.get("submission_state") == "retry_pending":
+            next_retry_at_raw = state.get("next_retry_at")
+            if state.get("submission_state") == "retry_pending" and next_retry_at_raw:
+                remaining_retry = float(next_retry_at_raw) - time.time()
+                if remaining_retry > 0:
+                    if not _sleep_cancellable(log_id, remaining_retry):
+                        cancel_stage(log_id)
+                        return
+                save_state(log_id, next_retry_at="")
+                state["next_retry_at"] = ""
+            provider_task_id, submitted_at, retry_delay, state = _submit_provider_attempt(
+                log_id=log_id,
+                is_public=is_public,
+                source=effective_source,
+                content_type=effective_content_type,
+                pipeline=pipeline,
+                state=state,
             )
-        return
-    if poll_number < _state_int(state, "poll_number"):
-        return
-    if state.get("submission_state") == "retry_pending":
+            if not provider_task_id:
+                if retry_delay is None:
+                    return
+                if not _sleep_cancellable(log_id, retry_delay):
+                    cancel_stage(log_id)
+                    return
+                save_state(log_id, next_retry_at="")
+                continue
+
+            if not _sleep_cancellable(log_id, settings.poll_interval):
+                cancel_stage(log_id)
+                return
+        else:
+            if state.get("submitted_at"):
+                submitted_at = float(state["submitted_at"])
+            elif resume_submitted_at is not None:
+                submitted_at = float(resume_submitted_at)
+            else:
+                submitted_at = time.time()
+
+        poll_number = _state_int(state, "poll_number") + 1
         save_state(log_id, poll_number=poll_number)
-        submit_real_to_render(
-            log_id, is_public, state["source"],
-            state.get("content_type") or "image/png", queue_prefix,
-            model_version, pipeline.to_payload(),
-        )
-        return
-    if state.get("provider_task_id") and state["provider_task_id"] != provider_task_id:
-        # Ignore delayed jobs from a previous generation attempt.
-        return
-    save_state(log_id, poll_number=poll_number)
+        state["poll_number"] = str(poll_number)
 
-    elapsed = time.time() - float(submitted_at)
-    intermediate_key = state.get("intermediate_key")
-
-    if not intermediate_key:
         result_url = (
             state.get("result_url")
             if state.get("provider_status") == "succeeded"
@@ -1298,19 +1393,21 @@ def poll_real_to_render(
                     timing["provider_progress"] = status.progress
             except Exception as exc:
                 traceback.print_exc()
-                schedule_stage_recovery(
+                delay, state = _record_stage_retry(
                     log_id=log_id,
-                    is_public=is_public,
                     provider_task_id=provider_task_id,
-                    submitted_at=submitted_at,
-                    queue_prefix=queue_prefix,
                     poll_number=poll_number,
                     phase="provider_status_api",
                     error=exc,
-                    pipeline=pipeline,
                     state=state,
                 )
-                return
+                if delay is None:
+                    return
+                if not _sleep_cancellable(log_id, delay):
+                    cancel_stage(log_id)
+                    return
+                save_state(log_id, next_retry_at="")
+                continue
 
             save_state(
                 log_id,
@@ -1320,8 +1417,11 @@ def poll_real_to_render(
                 last_polled_at=time.time(),
                 poll_number=poll_number,
             )
+            state["provider_status"] = status.status
+            state["progress"] = str(status.progress)
 
             if status.status == "running":
+                elapsed = time.time() - submitted_at
                 if elapsed >= settings.hard_wait:
                     fail_stage(
                         log_id,
@@ -1340,6 +1440,7 @@ def poll_real_to_render(
                         recovery_phase="provider_running",
                         last_error="",
                     )
+                    state["recovery_phase"] = "provider_running"
                     report_status(
                         log_id,
                         "processing",
@@ -1347,7 +1448,9 @@ def poll_real_to_render(
                         provider_submission_state="accepted",
                     )
                 if delayed and not state.get("soft_timeout_at"):
-                    save_state(log_id, soft_timeout_at=time.time())
+                    now_ts = time.time()
+                    save_state(log_id, soft_timeout_at=now_ts)
+                    state["soft_timeout_at"] = str(now_ts)
                     report_status(
                         log_id,
                         "processing",
@@ -1355,35 +1458,30 @@ def poll_real_to_render(
                         provider_submission_state="accepted",
                         provider_delayed=True,
                     )
-                schedule_poll(
-                    log_id=log_id,
-                    is_public=is_public,
-                    provider_task_id=provider_task_id,
-                    submitted_at=submitted_at,
-                    queue_prefix=queue_prefix,
-                    poll_number=poll_number + 1,
-                    model_version=model_version,
-                    pipeline=pipeline,
-                    delay_seconds=(
-                        settings.delayed_poll_interval
-                        if delayed
-                        else settings.poll_interval
-                    ),
+                wait_seconds = (
+                    settings.delayed_poll_interval
+                    if delayed
+                    else settings.poll_interval
                 )
-                return
+                if not _sleep_cancellable(log_id, wait_seconds):
+                    cancel_stage(log_id)
+                    return
+                continue
 
             if status.status in TERMINAL_FAILURE_STATUSES:
-                handle_provider_failure(
+                delay, state = _handle_provider_failure_in_group(
                     status,
                     log_id=log_id,
-                    is_public=is_public,
-                    submitted_at=submitted_at,
-                    queue_prefix=queue_prefix,
                     poll_number=poll_number,
-                    pipeline=pipeline,
                     state=state,
                 )
-                return
+                if delay is None:
+                    return
+                if not _sleep_cancellable(log_id, delay):
+                    cancel_stage(log_id)
+                    return
+                save_state(log_id, next_retry_at="")
+                continue
 
             result_url = status.result_url
             result_deadline = float(
@@ -1427,19 +1525,21 @@ def poll_real_to_render(
                     failure_reason="result_recovery_timeout",
                 )
                 return
-            schedule_stage_recovery(
+            delay, state = _record_stage_retry(
                 log_id=log_id,
-                is_public=is_public,
                 provider_task_id=provider_task_id,
-                submitted_at=submitted_at,
-                queue_prefix=queue_prefix,
                 poll_number=poll_number,
                 phase="provider_result_download",
                 error=exc,
-                pipeline=pipeline,
                 state=state,
             )
-            return
+            if delay is None:
+                return
+            if not _sleep_cancellable(log_id, delay):
+                cancel_stage(log_id)
+                return
+            save_state(log_id, next_retry_at="")
+            continue
 
         try:
             with timed_step("normalize_render", log_id) as timing:
@@ -1463,38 +1563,46 @@ def poll_real_to_render(
                 timing["overlap_ratio"] = round(overlap, 6)
         except InvalidShapeError as exc:
             traceback.print_exc()
-            schedule_stage_recovery(
+            delay, state = _record_stage_retry(
                 log_id=log_id,
-                is_public=is_public,
                 provider_task_id=provider_task_id,
-                submitted_at=submitted_at,
-                queue_prefix=queue_prefix,
                 poll_number=poll_number,
                 phase="validate_shape",
                 error=exc,
-                pipeline=pipeline,
                 state=state,
                 restart_provider=True,
                 failure_reason="invalid_shape",
             )
-            return
+            if delay is None:
+                return
+            if not _sleep_cancellable(log_id, delay):
+                cancel_stage(log_id)
+                return
+            save_state(log_id, next_retry_at="")
+            continue
         except Exception as exc:
             traceback.print_exc()
-            schedule_stage_recovery(
+            delay, state = _record_stage_retry(
                 log_id=log_id,
-                is_public=is_public,
                 provider_task_id=provider_task_id,
-                submitted_at=submitted_at,
-                queue_prefix=queue_prefix,
                 poll_number=poll_number,
                 phase="normalize_render",
                 error=exc,
-                pipeline=pipeline,
                 state=state,
             )
+            if delay is None:
+                return
+            if not _sleep_cancellable(log_id, delay):
+                cancel_stage(log_id)
+                return
+            save_state(log_id, next_retry_at="")
+            continue
+
+        if is_task_cancelled(log_id):
+            cancel_stage(log_id)
             return
 
-        intermediate_key = f"real_to_render_intermediate/{log_id}.png"
+        candidate_key = f"real_to_render_intermediate/{log_id}.png"
         try:
             with timed_step(
                 "s3_upload",
@@ -1503,26 +1611,29 @@ def poll_real_to_render(
                 size_mb=size_mb(len(normalized_png)),
             ):
                 object_storage().upload_png(
-                    intermediate_key,
+                    candidate_key,
                     normalized_png,
                     is_public,
                 )
         except Exception as exc:
             traceback.print_exc()
-            schedule_stage_recovery(
+            delay, state = _record_stage_retry(
                 log_id=log_id,
-                is_public=is_public,
                 provider_task_id=provider_task_id,
-                submitted_at=submitted_at,
-                queue_prefix=queue_prefix,
                 poll_number=poll_number,
                 phase="s3_upload",
                 error=exc,
-                pipeline=pipeline,
                 state=state,
             )
-            return
+            if delay is None:
+                return
+            if not _sleep_cancellable(log_id, delay):
+                cancel_stage(log_id)
+                return
+            save_state(log_id, next_retry_at="")
+            continue
 
+        intermediate_key = candidate_key
         save_state(
             log_id,
             provider_status="succeeded",
@@ -1531,48 +1642,220 @@ def poll_real_to_render(
             dimensions=f"{dimensions[0]}x{dimensions[1]}",
             recovery_phase="handoff_pending",
         )
+        state = load_state(log_id)
 
-    report_status(
-        log_id,
-        "pending_skin",
-        provider_task_id=provider_task_id,
-        provider_submission_state="accepted",
-        image_to_skin_edited_result=intermediate_key,
+    # --- Stage 2: hand off to render_to_uv (if not already handed off) & wait ---
+    provider_task_id = state.get("provider_task_id") or ""
+    already_handed_off = (
+        state.get("recovery_phase") in {"waiting_render_to_uv", "complete"}
+        or state.get("terminal_status") == "handed_off"
     )
-    try:
-        with timed_step("enqueue_render_to_uv", log_id):
-            enqueue_render_to_uv_once(
-                log_id=log_id,
-                is_public=is_public,
-                intermediate_key=intermediate_key,
-                queue_prefix=queue_prefix,
-                model_version=model_version,
-                dense_uv_checkpoint_file=(
-                    pipeline.dense_uv_checkpoint_file
-                ),
-                DMR_mappings_dir=pipeline.DMR_mappings_dir,
-            )
-    except Exception as exc:
-        traceback.print_exc()
-        schedule_stage_recovery(
-            log_id=log_id,
-            is_public=is_public,
+    if not already_handed_off:
+        if is_task_cancelled(log_id):
+            cancel_stage(log_id)
+            return
+        try:
+            existing_done = get_render_to_uv_done(redis_connection(), log_id)
+        except Exception:
+            existing_done = None
+        if existing_done is not None:
+            already_handed_off = True
+
+    if not already_handed_off:
+        report_status(
+            log_id,
+            "pending_skin",
             provider_task_id=provider_task_id,
-            submitted_at=submitted_at,
-            queue_prefix=queue_prefix,
-            poll_number=poll_number,
-            phase="enqueue_render_to_uv",
-            error=exc,
-            pipeline=pipeline,
-            state=state,
-            backend_status="pending_skin",
+            provider_submission_state="accepted",
             image_to_skin_edited_result=intermediate_key,
         )
-        return
+        while True:
+            if is_task_cancelled(log_id):
+                cancel_stage(log_id)
+                return
+            try:
+                with timed_step("enqueue_render_to_uv", log_id):
+                    enqueue_render_to_uv_once(
+                        log_id=log_id,
+                        is_public=is_public,
+                        intermediate_key=intermediate_key,
+                        queue_prefix=queue_prefix,
+                        model_version=resolved_model_version,
+                        dense_uv_checkpoint_file=(
+                            pipeline.dense_uv_checkpoint_file
+                        ),
+                        DMR_mappings_dir=pipeline.DMR_mappings_dir,
+                    )
+                break
+            except Exception as exc:
+                traceback.print_exc()
+                delay, state = _record_stage_retry(
+                    log_id=log_id,
+                    provider_task_id=provider_task_id,
+                    poll_number=_state_int(state, "poll_number"),
+                    phase="enqueue_render_to_uv",
+                    error=exc,
+                    state=state,
+                    backend_status="pending_skin",
+                    image_to_skin_edited_result=intermediate_key,
+                )
+                if delay is None:
+                    return
+                if not _sleep_cancellable(log_id, delay):
+                    cancel_stage(log_id)
+                    return
+                save_state(log_id, next_retry_at="")
 
+        save_state(
+            log_id,
+            recovery_phase="waiting_render_to_uv",
+        )
+
+    with timed_step("wait_render_to_uv", log_id) as timing:
+        stage2_outcome = wait_for_render_to_uv(log_id)
+        timing["stage2_outcome"] = stage2_outcome
+
+    if stage2_outcome != "wait_timeout":
+        save_state(
+            log_id,
+            terminal_status="completed",
+            recovery_phase="complete",
+            stage2_outcome=stage2_outcome,
+            finished_at=time.time(),
+        )
+
+
+@serialized_stage_task
+def submit_real_to_render(
+    log_id: str,
+    is_public: bool,
+    source: str,
+    content_type: str = "image/png",
+    queue_prefix: str = "",
+    model_version: str | None = None,
+    pipeline: Mapping[str, object] | None = None,
+) -> None:
+    """Execute Stage 1 (real_to_render) and wait for Stage 2 (render_to_uv)."""
+    _run_task_group(
+        log_id=log_id,
+        is_public=is_public,
+        source=source,
+        content_type=content_type,
+        queue_prefix=queue_prefix,
+        model_version=model_version,
+        pipeline_payload=pipeline,
+    )
+
+
+@serialized_stage_task
+def resume_real_to_render(
+    log_id: str,
+    is_public: bool,
+    source: str,
+    content_type: str,
+    queue_prefix: str,
+    provider_task_id: str,
+    model_version: str | None = None,
+    pipeline: Mapping[str, object] | None = None,
+) -> None:
+    """Recover an accepted task and finish both Stage 1 and Stage 2 as one group."""
+    state = load_state(log_id)
+    try:
+        resolved_model_version, resolved_pipeline = resolve_task_pipeline(
+            model_version,
+            state.get("model_version"),
+            pipeline,
+            state.get("pipeline_json"),
+        )
+    except ValueError as exc:
+        report_model_error(
+            log_id,
+            exc,
+            model_version or state.get("model_version"),
+        )
+        return
+    if state.get("terminal_status") in TERMINAL_GROUP_STATUSES:
+        return
+    if state.get("submission_state") == "retry_pending":
+        _run_task_group(
+            log_id=log_id,
+            is_public=is_public,
+            source=source,
+            content_type=content_type,
+            queue_prefix=queue_prefix,
+            model_version=resolved_model_version,
+            pipeline_payload=resolved_pipeline.to_payload(),
+        )
+        return
+    effective_provider_task_id = state.get("provider_task_id") or provider_task_id
+    submitted_at = float(state.get("submitted_at") or time.time())
     save_state(
         log_id,
-        terminal_status="handed_off",
-        recovery_phase="complete",
-        finished_at=time.time(),
+        source=source,
+        content_type=content_type,
+        submission_state="accepted",
+        provider_task_id=effective_provider_task_id,
+        submitted_at=submitted_at,
+        model_version=resolved_model_version,
+        pipeline_json=json.dumps(
+            resolved_pipeline.to_payload(), ensure_ascii=False, sort_keys=True
+        ),
+    )
+    report_status(
+        log_id,
+        "processing",
+        provider_task_id=effective_provider_task_id,
+        provider_submission_state="accepted",
+        retrying=True,
+        error_origin="backend_recovery",
+    )
+    _run_task_group(
+        log_id=log_id,
+        is_public=is_public,
+        source=source,
+        content_type=content_type,
+        queue_prefix=queue_prefix,
+        model_version=resolved_model_version,
+        pipeline_payload=resolved_pipeline.to_payload(),
+        resume_provider_task_id=effective_provider_task_id,
+        resume_submitted_at=submitted_at,
+    )
+
+
+@serialized_stage_task
+def poll_real_to_render(
+    log_id: str,
+    is_public: bool,
+    provider_task_id: str,
+    submitted_at: float,
+    queue_prefix: str = "",
+    poll_number: int = 1,
+    model_version: str | None = None,
+    pipeline: Mapping[str, object] | None = None,
+) -> None:
+    """Continue a legacy or callback-scheduled stage-1 job through Stage 2 completion."""
+    state = load_state(log_id)
+    if state.get("terminal_status") in TERMINAL_GROUP_STATUSES:
+        return
+    if poll_number < _state_int(state, "retry_poll_number"):
+        return
+    if poll_number < _state_int(state, "poll_number"):
+        return
+    if (
+        state.get("provider_task_id")
+        and provider_task_id
+        and state["provider_task_id"] != provider_task_id
+    ):
+        # Ignore delayed jobs from a previous generation attempt.
+        return
+    _run_task_group(
+        log_id=log_id,
+        is_public=is_public,
+        source=state.get("source") or "",
+        content_type=state.get("content_type") or "image/png",
+        queue_prefix=queue_prefix,
+        model_version=model_version,
+        pipeline_payload=pipeline,
+        resume_provider_task_id=provider_task_id or None,
+        resume_submitted_at=submitted_at,
     )

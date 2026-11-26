@@ -1,19 +1,49 @@
 import logging
+import time
+import uuid
 from datetime import datetime, timezone
 
+import redis
 from redis import Redis
 from rq import Queue, Worker
+from rq.exceptions import DequeueTimeout, NoSuchJobError
 from rq.executions import Execution
-from rq.exceptions import NoSuchJobError
 from rq.job import Job, JobStatus
 from rq.utils import as_text, utcparse
+from rq.worker import WorkerStatus
+
+from task_group import (
+    DEFAULT_GROUP_LEASE_KEY,
+    DEFAULT_STAGE2_QUEUE_BASE,
+    acquire_group_lease,
+    force_release_group_lease_for_worker,
+    release_group_lease,
+    renew_group_lease,
+    stage2_has_pending_work,
+)
 
 
 RECOVERABLE_TASKS = {
     "tasks.submit_real_to_render",
     "tasks.poll_real_to_render",
+    "tasks.resume_real_to_render",
 }
 logger = logging.getLogger("rq.worker")
+
+
+def enforce_group_job_timeout(job, min_timeout: int | None) -> bool:
+    """Ensure queued stage-1 jobs have enough timeout for the full task group."""
+    if not min_timeout or min_timeout <= 0:
+        return False
+    if getattr(job, "func_name", None) not in RECOVERABLE_TASKS:
+        return False
+    current_timeout = getattr(job, "timeout", None)
+    if current_timeout == -1:
+        return False
+    if current_timeout is not None and current_timeout >= min_timeout:
+        return False
+    job.timeout = min_timeout
+    return True
 
 
 def worker_owns_job(
@@ -86,6 +116,7 @@ def recover_interrupted_jobs(
     connection: Redis,
     queues: list[Queue],
     orphan_grace_seconds: int,
+    group_lease_key: str = DEFAULT_GROUP_LEASE_KEY,
 ) -> int:
     """Requeue real-to-render jobs whose owning RQ worker has disappeared."""
     recovered = 0
@@ -120,12 +151,26 @@ def recover_interrupted_jobs(
                     orphan_grace_seconds,
                 ):
                     continue
+                dead_worker_name = getattr(job, "worker_name", None)
                 requeue_interrupted_job(
                     connection,
                     queue,
                     job,
                     execution_id,
                 )
+                if dead_worker_name:
+                    try:
+                        force_release_group_lease_for_worker(
+                            connection,
+                            group_lease_key,
+                            dead_worker_name,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to release group lease for dead worker %s: %s",
+                            dead_worker_name,
+                            exc,
+                        )
                 recovered += 1
                 logger.warning(
                     "Recovered interrupted real-to-render job %s from %s",
@@ -138,19 +183,297 @@ def recover_interrupted_jobs(
 
 
 class RecoveringWorker(Worker):
-    """RQ worker that periodically recovers jobs orphaned by forced restarts."""
+    """RQ worker that serializes Stage 1 + Stage 2 as one task group."""
 
-    def __init__(self, *args, orphan_grace_seconds: int, **kwargs):
+    def __init__(
+        self,
+        *args,
+        orphan_grace_seconds: int,
+        group_job_timeout: int | None = 3600,
+        stage2_queue_base: str = DEFAULT_STAGE2_QUEUE_BASE,
+        group_lease_key: str = DEFAULT_GROUP_LEASE_KEY,
+        group_lease_ttl: int = 120,
+        group_gate_poll_interval: float = 1.0,
+        **kwargs,
+    ):
         self.orphan_grace_seconds = orphan_grace_seconds
+        self.group_job_timeout = group_job_timeout
+        self.stage2_queue_base = stage2_queue_base
+        self.group_lease_key = group_lease_key
+        self.group_lease_ttl = group_lease_ttl
+        self.group_gate_poll_interval = group_gate_poll_interval
+        self._active_group_lease_token: str | None = None
         super().__init__(*args, **kwargs)
+        self.job_monitoring_interval = min(
+            self.job_monitoring_interval,
+            max(10, self.group_lease_ttl // 4),
+        )
 
     def recover_interrupted_jobs(self) -> int:
         return recover_interrupted_jobs(
             self.connection,
             self.queues,
             self.orphan_grace_seconds,
+            group_lease_key=self.group_lease_key,
         )
 
     def run_maintenance_tasks(self):
         self.recover_interrupted_jobs()
         super().run_maintenance_tasks()
+
+    def _has_queued_stage1_job(self) -> bool:
+        with self.connection.pipeline() as pipe:
+            for queue in self._ordered_queues:
+                pipe.llen(queue.key)
+            counts = pipe.execute()
+        return any(int(count or 0) > 0 for count in counts)
+
+    def _release_active_group_lease(self) -> None:
+        token = self._active_group_lease_token
+        if not token:
+            return
+        self._active_group_lease_token = None
+        try:
+            release_group_lease(self.connection, self.group_lease_key, token)
+        except Exception as exc:
+            self.log.warning(
+                "Worker %s: failed to release active group lease: %s",
+                self.name,
+                exc,
+            )
+
+    def dequeue_job_and_maintain_ttl(
+        self,
+        timeout: int | None,
+        max_idle_time: int | None = None,
+    ) -> tuple[Job, Queue] | None:
+        """Dequeue the next stage-1 job only when stage 2 and the group lease are idle.
+
+        Keeping waiting jobs in Redis until the prior task group finishes both
+        Stage 1 and Stage 2 guarantees:
+        - zero GPU overlap between FIBO2 (stage 1) and Dense UV (stage 2);
+        - no premature submission into FIBO2's internal FIFO queue; and
+        - Pro priority promotions always take effect ahead of queued normal jobs.
+        """
+        qnames = ",".join(self.queue_names())
+        self.set_state(WorkerStatus.IDLE)
+        self.procline("Listening on " + qnames)
+        self.log.debug(
+            "Worker %s: *** Listening on %s (task-group gated by %s)...",
+            self.name,
+            qnames,
+            self.stage2_queue_base,
+        )
+        connection_wait_time = 1.0
+        idle_since = time.monotonic()
+        last_heartbeat = 0.0
+        heartbeat_interval = max(10.0, min(30.0, self.group_lease_ttl / 4.0))
+
+        while True:
+            if self._stop_requested:
+                return None
+
+            acquired_token: str | None = None
+            try:
+                now_mono = time.monotonic()
+                if now_mono - last_heartbeat >= heartbeat_interval:
+                    self.heartbeat()
+                    last_heartbeat = now_mono
+
+                if self.should_run_maintenance_tasks:
+                    self.run_maintenance_tasks()
+
+                if not self._has_queued_stage1_job():
+                    if timeout is None:
+                        return None
+                    if (
+                        max_idle_time is not None
+                        and (time.monotonic() - idle_since) >= max_idle_time
+                    ):
+                        return None
+                    time.sleep(self.group_gate_poll_interval)
+                    continue
+
+                if stage2_has_pending_work(
+                    self.connection,
+                    self.stage2_queue_base,
+                ):
+                    self.log.debug(
+                        "Worker %s: stage-2 %s has active work; deferring stage-1 dequeue",
+                        self.name,
+                        self.stage2_queue_base,
+                    )
+                    if timeout is None:
+                        return None
+                    if (
+                        max_idle_time is not None
+                        and (time.monotonic() - idle_since) >= max_idle_time
+                    ):
+                        return None
+                    time.sleep(self.group_gate_poll_interval)
+                    continue
+
+                candidate_token = f"{self.name}:{uuid.uuid4().hex}"
+                if not acquire_group_lease(
+                    self.connection,
+                    self.group_lease_key,
+                    candidate_token,
+                    self.group_lease_ttl,
+                ):
+                    self.log.debug(
+                        "Worker %s: active task-group lease is held; waiting",
+                        self.name,
+                    )
+                    if timeout is None:
+                        return None
+                    if (
+                        max_idle_time is not None
+                        and (time.monotonic() - idle_since) >= max_idle_time
+                    ):
+                        return None
+                    time.sleep(self.group_gate_poll_interval)
+                    continue
+                acquired_token = candidate_token
+
+                # Re-verify stage 2 under the lease to close the race where
+                # another worker enqueued stage 2 right before we acquired it.
+                if stage2_has_pending_work(
+                    self.connection,
+                    self.stage2_queue_base,
+                ):
+                    release_group_lease(
+                        self.connection,
+                        self.group_lease_key,
+                        acquired_token,
+                    )
+                    acquired_token = None
+                    if timeout is None:
+                        return None
+                    if (
+                        max_idle_time is not None
+                        and (time.monotonic() - idle_since) >= max_idle_time
+                    ):
+                        return None
+                    time.sleep(self.group_gate_poll_interval)
+                    continue
+
+                result = self.queue_class.dequeue_any(
+                    self._ordered_queues,
+                    None,
+                    connection=self.connection,
+                    job_class=self.job_class,
+                    serializer=self.serializer,
+                    death_penalty_class=self.death_penalty_class,
+                )
+                if result is None:
+                    release_group_lease(
+                        self.connection,
+                        self.group_lease_key,
+                        acquired_token,
+                    )
+                    acquired_token = None
+                    if timeout is None:
+                        return None
+                    time.sleep(self.group_gate_poll_interval)
+                    continue
+
+                job, queue = result
+                self._active_group_lease_token = acquired_token
+                acquired_token = None
+                self.reorder_queues(reference_queue=queue)
+                job.redis_server_version = self.get_redis_server_version()
+                if self.log_job_description:
+                    self.log.info(
+                        "%s: %s (%s)", queue.name, job.description, job.id
+                    )
+                else:
+                    self.log.info("%s: %s", queue.name, job.id)
+                self.heartbeat()
+                return result
+
+            except DequeueTimeout:
+                if acquired_token:
+                    release_group_lease(
+                        self.connection,
+                        self.group_lease_key,
+                        acquired_token,
+                    )
+                if (
+                    max_idle_time is not None
+                    and (time.monotonic() - idle_since) >= max_idle_time
+                ):
+                    return None
+            except (
+                redis.exceptions.ConnectionError,
+                redis.exceptions.TimeoutError,
+            ) as conn_err:
+                if acquired_token:
+                    try:
+                        release_group_lease(
+                            self.connection,
+                            self.group_lease_key,
+                            acquired_token,
+                        )
+                    except Exception:
+                        pass
+                self.log.error(
+                    "Worker %s: Redis error while waiting for task group: %s retrying in %d seconds...",
+                    self.name,
+                    conn_err,
+                    connection_wait_time,
+                )
+                time.sleep(connection_wait_time)
+                connection_wait_time = min(
+                    connection_wait_time * self.exponential_backoff_factor,
+                    self.max_connection_wait_time,
+                )
+            except BaseException:
+                if acquired_token:
+                    try:
+                        release_group_lease(
+                            self.connection,
+                            self.group_lease_key,
+                            acquired_token,
+                        )
+                    except Exception:
+                        pass
+                raise
+
+    def execute_job(self, job: Job, queue: Queue):
+        previous_timeout = getattr(job, "timeout", None)
+        if (
+            enforce_group_job_timeout(job, self.group_job_timeout)
+            and previous_timeout != job.timeout
+        ):
+            self.log.warning(
+                "Worker %s: overriding task-group timeout for job %s from %s to %s",
+                self.name,
+                job.id,
+                previous_timeout,
+                job.timeout,
+            )
+        try:
+            return super().execute_job(job, queue)
+        finally:
+            self._release_active_group_lease()
+
+    def maintain_heartbeats(self, job: Job):
+        super().maintain_heartbeats(job)
+        if self._active_group_lease_token:
+            try:
+                renew_group_lease(
+                    self.connection,
+                    self.group_lease_key,
+                    self._active_group_lease_token,
+                    self.group_lease_ttl,
+                )
+            except Exception as exc:
+                self.log.warning(
+                    "Worker %s: failed to renew active group lease: %s",
+                    self.name,
+                    exc,
+                )
+
+    def teardown(self):
+        self._release_active_group_lease()
+        super().teardown()

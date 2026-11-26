@@ -19,6 +19,14 @@ def _positive_int(name: str, default: int) -> int:
     return value
 
 
+def _positive_float(name: str, default: float) -> float:
+    raw = os.getenv(name, str(default))
+    value = float(raw)
+    if value <= 0:
+        raise ValueError(f"{name} must be positive")
+    return value
+
+
 def _positive_int_tuple(
     name: str,
     default: tuple[int, ...],
@@ -80,9 +88,16 @@ class Settings:
     recovery_retry_intervals: tuple[int, ...]
     poll_job_retry_max: int
     job_timeout: int
+    group_job_timeout: int
     state_ttl: int
     recovery_interval: int
     orphan_grace: int
+    stage2_queue_base: str
+    stage2_wait_timeout: int
+    stage2_poll_interval: float
+    group_gate_poll_interval: float
+    group_lease_key: str
+    group_lease_ttl: int
     render_to_uv_task: str
     render_to_uv_job_timeout: int
     render_to_uv_retry_max: int
@@ -143,6 +158,10 @@ def get_settings() -> Settings:
             "REAL_TO_RENDER_JOB_TIMEOUT_SECONDS",
             320,
         ),
+        group_job_timeout=_positive_int(
+            "REAL_TO_RENDER_GROUP_JOB_TIMEOUT_SECONDS",
+            3600,
+        ),
         state_ttl=_positive_int("REAL_TO_RENDER_STATE_TTL_SECONDS", 86400),
         recovery_interval=_positive_int(
             "REAL_TO_RENDER_RECOVERY_INTERVAL_SECONDS",
@@ -151,6 +170,30 @@ def get_settings() -> Settings:
         orphan_grace=_positive_int(
             "REAL_TO_RENDER_ORPHAN_GRACE_SECONDS",
             75,
+        ),
+        stage2_queue_base=os.getenv(
+            "RENDER_TO_UV_QUEUE_NAME",
+            "queue_render_to_uv",
+        ).strip() or "queue_render_to_uv",
+        stage2_wait_timeout=_positive_int(
+            "RENDER_TO_UV_WAIT_TIMEOUT_SECONDS",
+            1800,
+        ),
+        stage2_poll_interval=_positive_float(
+            "RENDER_TO_UV_WAIT_POLL_INTERVAL_SECONDS",
+            1.0,
+        ),
+        group_gate_poll_interval=_positive_float(
+            "REAL_TO_RENDER_GROUP_GATE_POLL_INTERVAL_SECONDS",
+            1.0,
+        ),
+        group_lease_key=os.getenv(
+            "SKIN_GENERATION_GROUP_LEASE_KEY",
+            "skin_generation:active_group",
+        ).strip() or "skin_generation:active_group",
+        group_lease_ttl=_positive_int(
+            "REAL_TO_RENDER_GROUP_LEASE_TTL_SECONDS",
+            120,
         ),
         render_to_uv_task=os.getenv(
             "RENDER_TO_UV_TASK", "worker_tasks.task_render_to_uv"

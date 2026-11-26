@@ -20,14 +20,23 @@ def main() -> None:
         health_check_interval=20,
         socket_connect_timeout=5,
         socket_timeout=20,
+        retry_on_timeout=True,
     )
     queues = [Queue(name, connection=connection) for name in names]
-    print(f"[*] Stage-1 worker listening on: {names}")
+    print(
+        f"[*] Task-group stage-1 worker listening on: {names} "
+        f"(gated by {settings.stage2_queue_base})"
+    )
     worker = RecoveringWorker(
         queues,
         connection=connection,
         maintenance_interval=settings.recovery_interval,
         orphan_grace_seconds=settings.orphan_grace,
+        group_job_timeout=settings.group_job_timeout,
+        stage2_queue_base=settings.stage2_queue_base,
+        group_lease_key=settings.group_lease_key,
+        group_lease_ttl=settings.group_lease_ttl,
+        group_gate_poll_interval=settings.group_gate_poll_interval,
     )
     worker.recover_interrupted_jobs()
     worker.work(with_scheduler=True)

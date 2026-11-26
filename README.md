@@ -7,14 +7,17 @@ not import or copy `SkingDataset/DDJ_real2render`.
 
 ```text
 entropydrop_backend
-  -> queue_real_to_render
-  -> this CPU/I/O worker
+  -> [high_]queue_real_to_render (all waiting task groups stay queued here)
+  -> this task-group coordinator worker (1 active task group at a time)
+       wait until [high_]queue_render_to_uv is idle & acquire active-group lease
        submit provider task (at most three automatic retries)
        persist provider_task_id in Redis and report it to the backend
-       schedule one short poll every 10 seconds
+       poll in-group every REAL_TO_RENDER_POLL_INTERVAL_SECONDS
        upload real_to_render_intermediate/<log_id>.png
-  -> queue_render_to_uv
-  -> entropydrop_gpu_worker
+       enqueue [high_]queue_render_to_uv
+       wait until stage-2 render_to_uv reaches terminal state
+  -> [high_]queue_render_to_uv
+  -> entropydrop_gpu_worker (publishes generation:render_to_uv:done:<log_id>)
 ```
 
 The backend remains the only service allowed to update the SQL user balance.
@@ -51,18 +54,25 @@ adds a positive `CreditLog(action="refund")`.
 An interrupted worker with no known submission outcome still requires
 reconciliation; a confirmed network exception uses the bounded retry policy.
 
-## Polling
+## Task-group serialization and polling
 
-The submit job returns after obtaining the provider task ID. It does not sleep.
-Each `poll_real_to_render` execution performs one GET and either:
+Stage 1 (`real_to_render`) and Stage 2 (`render_to_uv`) share a single GPU host
+and execute as one task group:
 
-1. schedules another poll after `REAL_TO_RENDER_POLL_INTERVAL_SECONDS`;
-2. schedules a bounded retry or reports terminal failure; or
-3. validates the generated silhouette, uploads the result, and hands off to
-   `queue_render_to_uv`.
+1. Before dequeuing a new Stage-1 job, `RecoveringWorker` verifies that
+   `[high_]queue_render_to_uv` has no live pending/running/retrying work and
+   acquires the Redis active-group lease (`skin_generation:active_group`).
+2. `submit_real_to_render` runs Stage 1 end-to-end inside the group (submit,
+   poll every `REAL_TO_RENDER_POLL_INTERVAL_SECONDS`, handle up to three
+   bounded retries, validate silhouette, upload intermediate), hands off to
+   `[high_]queue_render_to_uv`, and waits for Stage 2 to finish before
+   releasing the group for the next queued task.
+3. Waiting tasks remain `queued` in `[high_]queue_real_to_render` so Pro
+   priority promotion and FIFO ordering stay accurate end-to-end.
 
 The provider result URL is downloaded immediately because it is valid for only
-two hours.
+two hours. Legacy `poll_real_to_render` and `resume_real_to_render` entry
+points run through the same task-group flow for rolling-upgrade compatibility.
 
 ## Generated-shape validation
 
