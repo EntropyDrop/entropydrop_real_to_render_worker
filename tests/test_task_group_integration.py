@@ -650,3 +650,125 @@ def test_contended_lock_retry_requeues_at_front_in_rq_scheduler(
         job_behind_1.id.encode(),
         job_behind_2.id.encode(),
     ]
+
+
+def test_empty_gate_and_state_expiry_each_use_one_batch(redis_conn, monkeypatch):
+    from redis.client import Pipeline
+
+    batches = []
+    original = Pipeline.execute
+
+    def track(pipe, *args, **kwargs):
+        batches.append((pipe.transaction, [cmd[0] for cmd, _ in pipe.command_stack]))
+        return original(pipe, *args, **kwargs)
+
+    monkeypatch.setattr(Pipeline, "execute", track)
+    monkeypatch.setattr(tasks, "get_settings", lambda: SimpleNamespace(state_ttl=120))
+    assert not task_group.stage2_has_pending_work(redis_conn)
+    tasks.save_state("batch", progress=25)
+    assert batches == [
+        (True, ["LRANGE", "LRANGE", "ZRANGE", "ZRANGE", "ZRANGE"] * 2),
+        (True, ["HSET", "EXPIRE"]),
+    ]
+    assert 0 < redis_conn.ttl(tasks.state_key("batch")) <= 120
+
+
+def test_uv_arrival_while_acquiring_lease_still_blocks_stage1(redis_conn, monkeypatch):
+    _enqueue_stage1(redis_conn, "next")
+    acquire = recovery.acquire_group_lease
+
+    def acquire_and_enqueue(*args):
+        result = acquire(*args)
+        _enqueue_stage2(redis_conn, "late", high=True)
+        return result
+
+    monkeypatch.setattr(recovery, "acquire_group_lease", acquire_and_enqueue)
+    assert _make_worker(redis_conn).dequeue_job_and_maintain_ttl(timeout=None) is None
+    assert redis_conn.llen("rq:queue:queue_real_to_render") == 1
+    assert redis_conn.get(task_group.DEFAULT_GROUP_LEASE_KEY) is None
+
+
+def test_orphan_check_does_not_always_clean_registries(redis_conn, monkeypatch):
+    worker = _make_worker(redis_conn)
+    calls = []
+    monkeypatch.setattr(worker, "recover_interrupted_jobs", lambda: calls.append("recover"))
+    original = worker.clean_registries
+
+    def count_cleanup():
+        calls.append("full")
+        original()
+
+    monkeypatch.setattr(worker, "clean_registries", count_cleanup)
+    assert worker.should_run_maintenance_tasks
+    worker.run_maintenance_tasks()
+    assert not worker.should_run_maintenance_tasks
+    worker._next_recovery = 0
+    assert worker.should_run_maintenance_tasks
+    worker.run_maintenance_tasks()
+    assert calls == ["recover", "full", "recover"]
+    worker.last_cleaned_at -= timedelta(seconds=worker.maintenance_interval + 1)
+    assert worker.should_run_maintenance_tasks
+    worker.run_maintenance_tasks()
+    assert calls[-2:] == ["recover", "full"]
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_one_second_poll_counts_redis_time_and_respects_cancel(redis_conn, monkeypatch, cancel):
+    from test_tasks import RunningProvider, poll_settings
+
+    settings = poll_settings(poll_interval=1, state_ttl=120, result_queue_key="test-results")
+    monkeypatch.setattr(tasks, "get_settings", lambda: settings)
+    monkeypatch.setattr(tasks, "stage_task_lock", _REAL_STAGE_TASK_LOCK)
+    clock = [100.0]
+    starts = []
+    monkeypatch.setattr(tasks, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], time=lambda: clock[0],
+        perf_counter=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s),
+    ))
+    original = redis_conn.eval
+
+    def delayed_eval(script, *args):
+        if script == tasks._PERSIST_POLL:
+            clock[0] += 0.38
+        return original(script, *args)
+
+    monkeypatch.setattr(redis_conn, "eval", delayed_eval)
+
+    class Provider(SucceededProvider):
+        def get_status(self, task_id):
+            starts.append(clock[0])
+            clock[0] += 0.1
+            if len(starts) < 3:
+                return RunningProvider().get_status(task_id)
+            if cancel:
+                redis_conn.set(task_group.generation_cancellation_key("fast"), "1", ex=60)
+            return super().get_status(task_id)
+
+    uploads = []
+    monkeypatch.setattr(tasks, "provider_client", lambda model: Provider())
+    monkeypatch.setattr(tasks, "object_storage", lambda: SimpleNamespace(
+        upload_png=lambda *args: uploads.append(True),
+    ))
+    monkeypatch.setattr(tasks, "normalize_combined_render", lambda data: (b"png", (512, 512)))
+    monkeypatch.setattr(tasks, "validate_combined_render_shape", lambda data: 1.0)
+    monkeypatch.setattr(tasks, "enqueue_render_to_uv_once", lambda **kw: None)
+    monkeypatch.setattr(tasks, "wait_for_render_to_uv", lambda log_id: "done:success")
+    tasks.poll_real_to_render("fast", True, "provider", clock[0],
+                              model_version=MODEL_VERSION, pipeline=PIPELINE_PAYLOAD)
+    state = tasks.load_state("fast")
+    assert starts == pytest.approx([100, 101, 102])
+    assert state["terminal_status"] == ("cancelled" if cancel else "completed")
+    assert state["poll_number"] == ("2" if cancel else "3")
+    assert uploads == ([] if cancel else [True])
+    assert 0 < redis_conn.ttl(tasks.state_key("fast")) <= 120
+
+
+def test_stale_poll_cannot_replace_new_attempt_or_write_after_lock_loss(redis_conn, monkeypatch):
+    monkeypatch.setattr(tasks, "get_settings", lambda: SimpleNamespace(state_ttl=120))
+    tasks.save_state("stale", provider_task_id="new", progress=1)
+    with _REAL_STAGE_TASK_LOCK("stale") as acquired:
+        assert acquired
+        assert not tasks._persist_poll("stale", "old", progress=99)
+        redis_conn.set(task_group.stage_task_lock_key("stale"), "new-lock", ex=60)
+        assert not tasks._persist_poll("stale", "new", progress=98)
+    assert tasks.load_state("stale") == {"provider_task_id": "new", "progress": "1"}

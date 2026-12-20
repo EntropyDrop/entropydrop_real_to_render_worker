@@ -9,7 +9,7 @@ from rq import Queue, Worker
 from rq.exceptions import DequeueTimeout, NoSuchJobError
 from rq.executions import Execution
 from rq.job import Job, JobStatus
-from rq.utils import as_text, utcparse
+from rq.utils import as_text, parse_composite_key, utcparse
 from rq.worker import WorkerStatus
 
 from task_group import (
@@ -138,10 +138,14 @@ def recover_interrupted_jobs(
 ) -> int:
     """Requeue real-to-render jobs whose owning RQ worker has disappeared."""
     recovered = 0
-    for queue in queues:
+    with connection.pipeline(transaction=False) as pipe:
+        for queue in queues:
+            pipe.zrange(queue.started_job_registry.key, 0, -1)
+        snapshots = pipe.execute()
+    for queue, entries in zip(queues, snapshots):
         registry = queue.started_job_registry
-        entries = registry.get_job_and_execution_ids(cleanup=False)
-        for job_id, execution_id in entries:
+        for raw in entries:
+            job_id, execution_id = parse_composite_key(as_text(raw))
             try:
                 job = Job.fetch(job_id, connection=connection)
             except NoSuchJobError:
@@ -227,8 +231,11 @@ class RecoveringWorker(Worker):
         group_lease_key: str = DEFAULT_GROUP_LEASE_KEY,
         group_lease_ttl: int = 120,
         group_gate_poll_interval: float = 1.0,
+        recovery_interval: int = 15,
         **kwargs,
     ):
+        self.recovery_interval = recovery_interval
+        self._next_recovery = 0.0
         self.orphan_grace_seconds = orphan_grace_seconds
         self.group_job_timeout = group_job_timeout
         self.stage2_queue_base = stage2_queue_base
@@ -250,9 +257,21 @@ class RecoveringWorker(Worker):
             group_lease_key=self.group_lease_key,
         )
 
+    @property
+    def should_run_maintenance_tasks(self):
+        return time.monotonic() >= self._next_recovery or super().should_run_maintenance_tasks
+
     def run_maintenance_tasks(self):
+        # Recover before RQ can expire abandoned executions. Check scheduler
+        # health on the short interval even between full cleanups.
         self.recover_interrupted_jobs()
-        super().run_maintenance_tasks()
+        self._next_recovery = time.monotonic() + self.recovery_interval
+        if super().should_run_maintenance_tasks:
+            super().run_maintenance_tasks()
+        elif self.scheduler and (
+            not self.scheduler._process or not self.scheduler._process.is_alive()
+        ):
+            self.scheduler.acquire_locks(auto_start=True)
 
     def _has_queued_stage1_job(self) -> bool:
         with self.connection.pipeline() as pipe:

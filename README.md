@@ -176,6 +176,20 @@ Logged steps are `s3_download`, `prepare_api_request`,
 `enqueue_render_to_uv`. The validation record includes `overlap_ratio`.
 Signed URLs, credentials, prompts, and image contents are not logged.
 
+## Polling and queue maintenance
+
+For a low-latency local endpoint, set `REAL_TO_RENDER_POLL_INTERVAL_SECONDS=1`.
+This measures the interval between request starts, including the status call
+and Redis time. Each poll checks task ownership and cancellation and updates
+progress and TTL in one Redis call. Slow responses never overlap. The default
+remains 10 seconds. Delayed jobs and transient errors use their own backoff.
+
+Both queue priorities are checked in a single Redis transaction before
+acquiring the group lease, then checked again under the lease. The worker
+runs full RQ registry maintenance at startup and every
+`REAL_TO_RENDER_MAINTENANCE_INTERVAL_SECONDS` (default 300) between jobs.
+Orphan recovery and scheduler checks keep the shorter interval below.
+
 ## Restart recovery
 
 The worker checks the started registries at boot and every

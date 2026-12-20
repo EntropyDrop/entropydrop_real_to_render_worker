@@ -45,7 +45,8 @@ def main() -> None:
     worker = RecoveringWorker(
         queues,
         connection=connection,
-        maintenance_interval=settings.recovery_interval,
+        recovery_interval=settings.recovery_interval,
+        maintenance_interval=settings.maintenance_interval,
         orphan_grace_seconds=settings.orphan_grace,
         group_job_timeout=settings.group_job_timeout,
         stage2_queue_base=settings.stage2_queue_base,
@@ -53,7 +54,6 @@ def main() -> None:
         group_lease_ttl=settings.group_lease_ttl,
         group_gate_poll_interval=settings.group_gate_poll_interval,
     )
-    worker.recover_interrupted_jobs()
     worker.work(with_scheduler=True)
 
 

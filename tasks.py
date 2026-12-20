@@ -43,6 +43,7 @@ from task_group import (
     check_render_to_uv_status,
     clear_render_to_uv_done,
     get_render_to_uv_done,
+    generation_cancellation_key,
     is_generation_cancelled,
     make_render_to_uv_job_id,
     stage_task_lock_key,
@@ -59,6 +60,7 @@ logger = logging.getLogger("rq.job")
 _active_stage_task = ContextVar("active_stage_task", default=None)
 _active_stage_lock = ContextVar("active_stage_lock", default=None)
 _active_stage_lock_timeout = ContextVar("active_stage_lock_timeout", default=380)
+_next_stage_renewal = ContextVar("next_stage_renewal", default=0.0)
 
 
 def _stage_lock_timeout() -> int:
@@ -70,10 +72,13 @@ def _stage_lock_timeout() -> int:
 
 def _extend_stage_lock() -> None:
     lock = _active_stage_lock.get()
-    if lock is None:
+    now = time.monotonic()
+    if lock is None or now < _next_stage_renewal.get():
         return
     try:
-        lock.extend(_active_stage_lock_timeout.get(), replace_ttl=True)
+        timeout = _active_stage_lock_timeout.get()
+        lock.extend(timeout, replace_ttl=True)
+        _next_stage_renewal.set(now + min(20.0, timeout / 4))
     except Exception as exc:
         logger.debug("Failed to extend stage task lock: %s", exc)
 
@@ -149,9 +154,11 @@ def stage_task_lock(log_id: str) -> Iterator[bool]:
     task_token = _active_stage_task.set(log_id)
     lock_token = _active_stage_lock.set(lock)
     timeout_token = _active_stage_lock_timeout.set(timeout)
+    renewal_token = _next_stage_renewal.set(time.monotonic() + min(20.0, timeout / 4))
     try:
         yield True
     finally:
+        _next_stage_renewal.reset(renewal_token)
         _active_stage_lock_timeout.reset(timeout_token)
         _active_stage_lock.reset(lock_token)
         _active_stage_task.reset(task_token)
@@ -489,9 +496,43 @@ def save_state(log_id: str, **fields) -> None:
         for name, value in fields.items()
         if value is not None
     }
-    if mapping:
-        redis_connection().hset(key, mapping=mapping)
-    redis_connection().expire(key, settings.state_ttl)
+    with redis_connection().pipeline(transaction=True) as pipe:
+        if mapping:
+            pipe.hset(key, mapping=mapping)
+        pipe.expire(key, settings.state_ttl)
+        pipe.execute()
+
+
+# A response may arrive after cancellation or a change of owner.
+# Check those conditions and persist progress in a single Redis round trip.
+_PERSIST_POLL = """
+local state = KEYS[1]
+if ARGV[1] ~= '' and redis.call('get', KEYS[3]) ~= ARGV[1] then return -1 end
+local fields = redis.call('hmget', state, 'provider_task_id', 'terminal_status',
+                         'intermediate_key', 'submission_state')
+if fields[1] ~= ARGV[2] or (fields[2] or '') ~= '' or (fields[3] or '') ~= ''
+   or fields[4] == 'retry_pending' then return -1 end
+if redis.call('exists', KEYS[2]) == 1 then return 0 end
+redis.call('hset', state, unpack(ARGV, 4))
+redis.call('expire', state, ARGV[3])
+return 1
+"""
+
+
+def _persist_poll(log_id: str, provider_task_id: str, **fields) -> bool:
+    """Persist one poll only if this attempt still owns the task."""
+    lock = _active_stage_lock.get()
+    updates = [item for k, v in fields.items() if v is not None for item in (k, str(v))]
+    action = redis_connection().eval(
+        _PERSIST_POLL, 3, state_key(log_id), generation_cancellation_key(log_id),
+        stage_task_lock_key(log_id), lock.local.token if lock is not None else "",
+        provider_task_id, get_settings().state_ttl, *updates,
+    )
+    if action == 0:
+        cancel_stage(log_id)
+    elif action == -1:
+        logger.warning("Discarded superseded provider response for %s", log_id)
+    return action == 1
 
 
 def load_state(log_id: str) -> dict[str, str]:
@@ -1185,7 +1226,7 @@ def _submit_provider_attempt(
         )
         return None, 0.0, None, state
 
-    report_status(log_id, "processing")
+    report_status(log_id, "processing", model_version=state.get("model_version"))
     try:
         with timed_step(
             "s3_download",
@@ -1245,6 +1286,7 @@ def _submit_provider_attempt(
         log_id,
         "processing",
         provider_submission_state="in_flight",
+        model_version=state.get("model_version"),
     )
     try:
         with timed_step("provider_submit_api", log_id) as timing:
@@ -1303,6 +1345,7 @@ def _submit_provider_attempt(
         "processing",
         provider_task_id=provider_task_id,
         provider_submission_state="accepted",
+        model_version=state.get("model_version"),
     )
     return provider_task_id, submitted_at, None, updated_state
 
@@ -1388,13 +1431,22 @@ def _run_task_group(
 
     # --- Stage 1: real_to_render (submit -> poll -> download -> validate -> upload) ---
     intermediate_key = state.get("intermediate_key") or ""
+    fast_poll = settings.poll_interval == 1
+    next_poll_at = None
+    previous_poll = None
     while not intermediate_key:
-        if is_task_cancelled(log_id):
-            cancel_stage(log_id)
-            return
-
-        _extend_stage_lock()
-        state = load_state(log_id)
+        if next_poll_at is None:
+            if is_task_cancelled(log_id):
+                cancel_stage(log_id)
+                return
+            _extend_stage_lock()
+            state = load_state(log_id)
+        else:
+            # The previous atomic progress update checked cancellation and
+            # ownership. Count its round trip against the polling interval.
+            _extend_stage_lock()
+            time.sleep(max(0.0, next_poll_at - time.monotonic()))
+            next_poll_at = None
         if state.get("terminal_status") in TERMINAL_GROUP_STATUSES:
             return
         if state.get("intermediate_key"):
@@ -1429,7 +1481,12 @@ def _run_task_group(
                 save_state(log_id, next_retry_at="")
                 continue
 
-            if not _sleep_cancellable(log_id, settings.poll_interval):
+            if fast_poll:
+                if is_task_cancelled(log_id):
+                    cancel_stage(log_id)
+                    return
+                time.sleep(max(0.0, submitted_at + settings.poll_interval - time.time()))
+            elif not _sleep_cancellable(log_id, settings.poll_interval):
                 cancel_stage(log_id)
                 return
         else:
@@ -1441,7 +1498,8 @@ def _run_task_group(
                 submitted_at = time.time()
 
         poll_number = _state_int(state, "poll_number") + 1
-        save_state(log_id, poll_number=poll_number)
+        if not fast_poll:
+            save_state(log_id, poll_number=poll_number)
         state["poll_number"] = str(poll_number)
 
         result_url = (
@@ -1450,6 +1508,7 @@ def _run_task_group(
             else None
         )
         if not result_url:
+            poll_started = time.monotonic()
             try:
                 with timed_step(
                     "provider_status_api",
@@ -1460,10 +1519,16 @@ def _run_task_group(
                     status = provider_client(
                         pipeline.provider_model
                     ).get_status(provider_task_id)
+                    timing["observed_at"] = round(time.time(), 3)
+                    if previous_poll is not None and previous_poll[0] == provider_task_id:
+                        timing["poll_gap_seconds"] = round(poll_started - previous_poll[1], 3)
+                    previous_poll = (provider_task_id, poll_started)
                     timing["provider_status"] = status.status
                     timing["provider_progress"] = status.progress
             except Exception as exc:
                 traceback.print_exc()
+                if fast_poll:
+                    save_state(log_id, poll_number=poll_number)
                 delay, state = _record_stage_retry(
                     log_id=log_id,
                     provider_task_id=provider_task_id,
@@ -1480,16 +1545,20 @@ def _run_task_group(
                 save_state(log_id, next_retry_at="")
                 continue
 
-            save_state(
-                log_id,
-                provider_task_id=provider_task_id,
+            state["provider_status"] = status.status
+            state["progress"] = str(status.progress)
+            poll_fields = dict(
                 provider_status=status.status,
                 progress=status.progress,
                 last_polled_at=time.time(),
                 poll_number=poll_number,
             )
-            state["provider_status"] = status.status
-            state["progress"] = str(status.progress)
+            if status.status != "succeeded":
+                if fast_poll:
+                    if not _persist_poll(log_id, provider_task_id, **poll_fields):
+                        return
+                else:
+                    save_state(log_id, provider_task_id=provider_task_id, **poll_fields)
 
             if status.status == "running":
                 elapsed = time.time() - submitted_at
@@ -1529,6 +1598,9 @@ def _run_task_group(
                         provider_submission_state="accepted",
                         provider_delayed=True,
                     )
+                if fast_poll and not delayed:
+                    next_poll_at = poll_started + settings.poll_interval
+                    continue
                 wait_seconds = (
                     settings.delayed_poll_interval
                     if delayed
@@ -1559,9 +1631,7 @@ def _run_task_group(
                 state.get("result_deadline")
                 or (time.time() + settings.result_recovery_window)
             )
-            save_state(
-                log_id,
-                provider_status="succeeded",
+            poll_fields.update(
                 progress=100,
                 result_url=result_url,
                 result_url_obtained_at=(
@@ -1570,6 +1640,11 @@ def _run_task_group(
                 result_deadline=result_deadline,
                 recovery_phase="result_fetch_pending",
             )
+            if fast_poll:
+                if not _persist_poll(log_id, provider_task_id, **poll_fields):
+                    return
+            else:
+                save_state(log_id, **poll_fields)
             state = load_state(log_id)
 
         result_deadline = float(
@@ -1750,6 +1825,7 @@ def _run_task_group(
         report_status(
             log_id,
             "pending_skin",
+            model_version=resolved_model_version,
             provider_task_id=provider_task_id,
             provider_submission_state="accepted",
             image_to_skin_edited_result=intermediate_key,

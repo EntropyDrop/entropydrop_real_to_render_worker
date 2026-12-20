@@ -151,6 +151,7 @@ class Settings:
     s3_direct_fallback: bool = True
     local_intermediate_cache_dir: str | None = None
     local_intermediate_cache_ttl: int = 3600
+    maintenance_interval: int = 300
 
 
 @lru_cache(maxsize=1)
@@ -210,6 +211,9 @@ def get_settings() -> Settings:
         recovery_interval=_positive_int(
             "REAL_TO_RENDER_RECOVERY_INTERVAL_SECONDS",
             15,
+        ),
+        maintenance_interval=_positive_int(
+            "REAL_TO_RENDER_MAINTENANCE_INTERVAL_SECONDS", 300
         ),
         orphan_grace=_positive_int(
             "REAL_TO_RENDER_ORPHAN_GRACE_SECONDS",

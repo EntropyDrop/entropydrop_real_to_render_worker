@@ -275,43 +275,34 @@ def stage2_has_pending_work(
     """Return True if any non-cancelled, live stage-2 UV job is pending/running."""
     current_ts = time.time() if now_ts is None else now_ts
 
-    for q_name in stage2_queue_names(stage2_queue_base):
-        queue = Queue(q_name, connection=connection)
+    # Read both priorities in one snapshot. A queue -> WIP transition must
+    # not disappear between separate reads. Keep detailed liveness checks
+    # for occupied registries, including cancelled and stale entries.
+    with connection.pipeline(transaction=True) as pipe:
+        for name in stage2_queue_names(stage2_queue_base):
+            queue = Queue(name, connection=connection)
+            pipe.lrange(queue.intermediate_queue_key, 0, -1)
+            pipe.lrange(queue.key, 0, -1)
+            pipe.zrange(queue.started_job_registry.key, 0, -1, withscores=True)
+            pipe.zrange(queue.scheduled_job_registry.key, 0, -1)
+            pipe.zrange(queue.deferred_job_registry.key, 0, -1)
+        snapshot = pipe.execute()
 
-        for raw_id in connection.lrange(queue.intermediate_queue_key, 0, -1):
-            if _stage2_job_is_pending(
-                connection, as_text(raw_id), {"queued", "started"}
-            ):
-                return True
-
-        for raw_id in connection.lrange(queue.key, 0, -1):
-            if _stage2_job_is_pending(
-                connection, as_text(raw_id), {"queued"}
-            ):
-                return True
-
-        for raw_member, score in connection.zrange(
-            queue.started_job_registry.key, 0, -1, withscores=True
+    for i in range(0, len(snapshot), 5):
+        intermediate, queued, started, scheduled, deferred = snapshot[i:i + 5]
+        for members, expected in (
+            (intermediate, {"queued", "started"}),
+            (queued, {"queued"}),
+            (scheduled, {"scheduled"}),
+            (deferred, {"deferred"}),
         ):
-            job_id = _wip_member_job_id(as_text(raw_member))
+            for member in members:
+                if _stage2_job_is_pending(connection, as_text(member), expected):
+                    return True
+        for member, score in started:
             if is_stage2_started_entry_live(
-                connection, job_id, float(score), now_ts=current_ts
-            ):
-                return True
-
-        for raw_id in connection.zrange(
-            queue.scheduled_job_registry.key, 0, -1
-        ):
-            if _stage2_job_is_pending(
-                connection, as_text(raw_id), {"scheduled"}
-            ):
-                return True
-
-        for raw_id in connection.zrange(
-            queue.deferred_job_registry.key, 0, -1
-        ):
-            if _stage2_job_is_pending(
-                connection, as_text(raw_id), {"deferred"}
+                connection, _wip_member_job_id(as_text(member)), float(score),
+                now_ts=current_ts,
             ):
                 return True
 
@@ -330,37 +321,40 @@ def check_render_to_uv_status(
     """
     current_ts = time.time() if now_ts is None else now_ts
 
-    done_marker = get_render_to_uv_done(connection, log_id)
-    if done_marker is not None:
-        return True, f"done:{done_marker}"
-
     job_id = make_render_to_uv_job_id(log_id)
-    try:
-        job = Job.fetch(job_id, connection=connection)
-    except NoSuchJobError:
-        return True, "job_missing"
+    with connection.pipeline(transaction=True) as pipe:
+        pipe.get(render_to_uv_done_key(log_id))
+        pipe.hmget(Job.key_for(job_id), "status", "origin", "worker_name")
+        pipe.exists(generation_cancellation_key(log_id))
+        marker, (raw_status, origin, worker), cancelled = pipe.execute()
+    if marker is not None:
+        return True, f"done:{as_text(marker)}"
+    if not raw_status:
+        # A missing status field on an existing hash is not a completion.
+        if connection.exists(Job.key_for(job_id)):
+            return False, "unknown"
+        marker = get_render_to_uv_done(connection, log_id)
+        return True, f"done:{marker}" if marker is not None else "job_missing"
 
-    status = _job_status_value(job)
+    status = as_text(raw_status)
     if status in RENDER_TO_UV_TERMINAL_JOB_STATUSES:
         return True, f"job_{status}"
 
     if status == "started":
-        candidate_queues = (
-            (job.origin,)
-            if job.origin
-            else stage2_queue_names(stage2_queue_base)
-        )
-        for q_name in candidate_queues:
-            wip_key = Queue(q_name, connection=connection).started_job_registry.key
-            for raw_member, score in connection.zrange(
-                wip_key, 0, -1, withscores=True
+        if worker:
+            queues = (as_text(origin),) if origin else stage2_queue_names(stage2_queue_base)
+            key = f"{Worker.redis_worker_namespace_prefix}{as_text(worker)}"
+            with connection.pipeline(transaction=True) as pipe:
+                pipe.hmget(key, "current_job", "death")
+                for name in queues:
+                    wip = Queue(name, connection=connection).started_job_registry.key
+                    pipe.zrange(wip, 0, -1, withscores=True)
+                (current, death), *registries = pipe.execute()
+            if current and as_text(current) == job_id and not death and any(
+                _wip_member_job_id(as_text(member)) == job_id and score > current_ts
+                for entries in registries for member, score in entries
             ):
-                if _wip_member_job_id(as_text(raw_member)) != job_id:
-                    continue
-                if is_stage2_started_entry_live(
-                    connection, job_id, float(score), now_ts=current_ts
-                ):
-                    return False, "started"
+                return False, "started"
         done_marker = get_render_to_uv_done(connection, log_id)
         if done_marker is not None:
             return True, f"done:{done_marker}"
@@ -369,8 +363,11 @@ def check_render_to_uv_status(
         return True, "started_stale"
 
     if status in {"queued", "scheduled", "deferred"}:
-        if is_generation_cancelled(connection, log_id):
+        if cancelled:
             try:
+                job = Job.fetch(job_id, connection=connection)
+                if _job_status_value(job) == "started":
+                    return False, "started"
                 job.cancel()
             except (InvalidJobOperation, NoSuchJobError):
                 pass
