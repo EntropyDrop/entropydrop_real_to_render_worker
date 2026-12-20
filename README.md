@@ -115,6 +115,27 @@ on each host. Drain a coordinator before reverting to `RENDER_TO_UV_MODE=queue`.
 The integration tests use a temporary Unix-socket Redis. Set
 `RENDER_TO_UV_CLIENT_DIR` to a matching checkout for the cross-worker tests.
 
+### Optional scheduling for high-latency Redis links
+
+On standalone Redis with RQ 2.10.0, a pinned inline worker consuming one
+priority/normal pair can set `REAL_TO_RENDER_BATCH_SCHEDULING=1`.
+The default is off. Other RQ versions and queue layouts use the standard
+worker. This optimization keeps one job per slot. It never reserves a
+second task while the first is active. A watched Redis transaction verifies
+queue order and registers the pop, slot lease, execution and owner together.
+A unique lease token resolves an ambiguous transaction reply. The job
+process uses its own post-fork connection. Only new tasks combine state,
+ownership and cancellation checks with progress updates. Retries and
+unusual registry states use the existing recovery logic.
+
+Roll out one healthy slot at a time via RQ warm shutdown. Check
+`Scheduler: BatchedWorker`, the `worker_dispatch` timings, completed job
+counts, priority queues and successful UV receipts before changing the
+other slot. Compare successive source download start times on the same
+slot. The dispatch marker now occurs after RQ registration. To revert,
+unset the option and warm-restart one slot at a time. No queue migration,
+model reload or provider parameter change is required.
+
 ## Generated-shape validation
 
 Before upload and GPU handoff, the worker removes the provider image's

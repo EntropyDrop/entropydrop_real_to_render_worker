@@ -45,6 +45,7 @@ from task_group import (
     check_render_to_uv_status,
     clear_render_to_uv_done,
     get_render_to_uv_done,
+    render_to_uv_done_key,
     generation_cancellation_key,
     is_generation_cancelled,
     make_render_to_uv_job_id,
@@ -373,8 +374,18 @@ def timed_step(
         logger.info(json.dumps(payload, ensure_ascii=False))
 
 
-@lru_cache(maxsize=1)
 def redis_connection() -> Redis:
+    # Only the opted-in RQ child can use this connection. The client already
+    # opened its own socket after fork for Job.perform(). Never pass sockets
+    # between processes or cache the current job outside its context.
+    job = get_current_job()
+    if getattr(job, "_inline_batch", False):
+        return job.connection
+    return _standalone_redis()
+
+
+@lru_cache(maxsize=1)
+def _standalone_redis() -> Redis:
     settings = get_settings()
     return Redis.from_url(
         settings.redis_url,
@@ -1220,6 +1231,55 @@ def wait_for_render_to_uv(log_id: str) -> str:
         time.sleep(min(poll_interval, remaining))
 
 
+# This script is exclusively for the first attempt of a new inline job.
+# Existing, cancelled and resumed jobs retain the full reconciliation path.
+# A lost response is safe: the initial status is emitted at most once.
+_INIT_FRESH = """
+if redis.call('get', KEYS[1]) ~= ARGV[1] then return -1 end
+if redis.call('exists', KEYS[5]) ~= 0 then return -1 end
+if redis.call('exists', KEYS[2], KEYS[3]) ~= 0 then return 0 end
+redis.call('hset', KEYS[2], 'model_version', ARGV[3], 'pipeline_json', ARGV[4],
+           'source', ARGV[5], 'content_type', ARGV[6])
+redis.call('expire', KEYS[2], ARGV[2])
+redis.call('lpush', KEYS[4], ARGV[7])
+return 1
+"""
+
+_MARK_SUBMIT = """
+if redis.call('get', KEYS[1]) ~= ARGV[1] then return -1 end
+if redis.call('exists', KEYS[5]) ~= 0 then return -1 end
+if redis.call('exists', KEYS[3]) ~= 0 then return 0 end
+local vals=redis.call('hmget', KEYS[2], 'model_version','pipeline_json','terminal_status',
+                      'provider_task_id','intermediate_key','submission_state')
+if vals[1] ~= ARGV[3] or vals[2] ~= ARGV[4] or vals[3] or vals[4] or vals[5] then return -1 end
+if vals[6] and not (vals[6]=='in_flight' and redis.call('hget',KEYS[2],'submission_started_at')==ARGV[7]) then return -1 end
+if not vals[6] then
+    redis.call('hset', KEYS[2], 'submission_state', 'in_flight', 'provider_node', ARGV[5],
+               'submission_started_at', ARGV[7])
+    if ARGV[6] ~= '' then redis.call('hset', KEYS[2], 'provider_slot', ARGV[6]) end
+    redis.call('expire', KEYS[2], ARGV[2])
+    redis.call('lpush', KEYS[4], ARGV[8])
+end
+return 1
+"""
+
+
+def _fresh_transition(log_id, script, version, payload, *args):
+    settings = get_settings()
+    lock = _active_stage_lock.get()
+    if lock is None or not lock.local.token:
+        raise RuntimeError("Missing task lock")
+    message = dict(log_id=log_id, status="processing", stage=STAGE, model_version=version)
+    if script == _MARK_SUBMIT:
+        message["provider_submission_state"] = "in_flight"
+    return redis_connection().eval(
+        script, 5, stage_task_lock_key(log_id), state_key(log_id),
+        generation_cancellation_key(log_id), settings.result_queue_key,
+        render_to_uv_done_key(log_id), lock.local.token, settings.state_ttl,
+        version, payload, *args, json.dumps(message, ensure_ascii=False),
+    )
+
+
 def _submit_provider_attempt(
     *,
     log_id: str,
@@ -1228,6 +1288,7 @@ def _submit_provider_attempt(
     content_type: str,
     pipeline: SkinPipelineParams,
     state: dict[str, str],
+    fresh: bool = False,
 ) -> tuple[str | None, float, int | None, dict[str, str]]:
     """Run one Stage-1 submit attempt.
 
@@ -1235,7 +1296,7 @@ def _submit_provider_attempt(
     If `provider_task_id` is None and `retry_delay` is None, the task group has
     reached a terminal state (failed or cancelled) and must exit.
     """
-    if is_task_cancelled(log_id):
+    if not fresh and is_task_cancelled(log_id):
         cancel_stage(log_id)
         return None, 0.0, None, state
 
@@ -1260,7 +1321,8 @@ def _submit_provider_attempt(
         )
         return None, 0.0, None, state
 
-    report_status(log_id, "processing", model_version=state.get("model_version"))
+    if not fresh:
+        report_status(log_id, "processing", model_version=state.get("model_version"))
     try:
         with timed_step(
             "s3_download",
@@ -1307,23 +1369,34 @@ def _submit_provider_attempt(
         fail_stage(log_id, exc)
         return None, 0.0, None, state
 
-    if is_task_cancelled(log_id):
-        cancel_stage(log_id)
-        return None, 0.0, None, state
+    if fresh:
+        slot = get_settings().image_slot
+        allowed = _fresh_transition(
+            log_id, _MARK_SUBMIT, state["model_version"], state["pipeline_json"],
+            routes().local, "" if slot is None else slot, str(time.time()),
+        )
+        if allowed != 1:
+            if allowed == 0:
+                cancel_stage(log_id)
+            return None, 0.0, None, state
+    else:
+        if is_task_cancelled(log_id):
+            cancel_stage(log_id)
+            return None, 0.0, None, state
 
-    save_state(
-        log_id,
-        submission_state="in_flight",
-        provider_node=routes().local,
-        provider_slot=getattr(get_settings(), "image_slot", None),
-        submission_started_at=time.time(),
-    )
-    report_status(
-        log_id,
-        "processing",
-        provider_submission_state="in_flight",
-        model_version=state.get("model_version"),
-    )
+        save_state(
+            log_id,
+            submission_state="in_flight",
+            provider_node=routes().local,
+            provider_slot=getattr(get_settings(), "image_slot", None),
+            submission_started_at=time.time(),
+        )
+        report_status(
+            log_id,
+            "processing",
+            provider_submission_state="in_flight",
+            model_version=state.get("model_version"),
+        )
     try:
         with timed_step("provider_submit_api", log_id) as timing:
             extra = {}
@@ -1418,7 +1491,25 @@ def _run_task_group(
     between generation and UV extraction.
     """
     settings = get_settings()
-    state = load_state(log_id)
+    fresh = False
+    job = get_current_job()
+    if (getattr(job, "_inline_batch", False) and settings.inline_uv
+            and job.func_name == "tasks.submit_real_to_render"
+            and not resume_provider_task_id and model_version and pipeline_payload and source):
+        try:
+            _, candidate = resolve_task_pipeline(model_version, requested_pipeline=pipeline_payload)
+        except ValueError:
+            pass  # The normal path below reports invalid or inconsistent requests.
+        else:
+            payload = json.dumps(candidate.to_payload(), ensure_ascii=False, sort_keys=True)
+            status = _fresh_transition(
+                log_id, _INIT_FRESH, model_version, payload, source, content_type or "image/png",
+            )
+            if status < 0:
+                return
+            fresh = status == 1
+    state = (dict(model_version=model_version, pipeline_json=payload, source=source,
+                  content_type=content_type or "image/png") if fresh else load_state(log_id))
     try:
         resolved_model_version, pipeline = resolve_task_pipeline(
             model_version,
@@ -1485,7 +1576,11 @@ def _run_task_group(
     next_poll_at = None
     previous_poll = None
     while not intermediate_key:
-        if next_poll_at is None:
+        first_attempt = fresh
+        fresh = False
+        if first_attempt:
+            _extend_stage_lock()
+        elif next_poll_at is None:
             if is_task_cancelled(log_id):
                 cancel_stage(log_id)
                 return
@@ -1521,6 +1616,7 @@ def _run_task_group(
                 content_type=effective_content_type,
                 pipeline=pipeline,
                 state=state,
+                fresh=first_attempt,
             )
             if not provider_task_id:
                 if retry_delay is None:

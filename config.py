@@ -152,6 +152,7 @@ class Settings:
     local_intermediate_cache_dir: str | None = None
     local_intermediate_cache_ttl: int = 3600
     maintenance_interval: int = 300
+    batch_scheduling: bool = False
     inline_uv: bool = False
     image_slot: int | None = None
 
@@ -167,6 +168,7 @@ def get_settings() -> Settings:
     if slot and (not slot.isascii() or not slot.isdecimal() or int(slot) >= 256):
         raise ValueError("Invalid IMAGE_API_SLOT")
     return Settings(
+        batch_scheduling=mode == "inline_http" and _bool("REAL_TO_RENDER_BATCH_SCHEDULING", False),
         inline_uv=mode == "inline_http",
         image_slot=int(slot) if slot else None,
         redis_url=_required("REDIS_URL"),
