@@ -772,3 +772,22 @@ def test_stale_poll_cannot_replace_new_attempt_or_write_after_lock_loss(redis_co
         redis_conn.set(task_group.stage_task_lock_key("stale"), "new-lock", ex=60)
         assert not tasks._persist_poll("stale", "new", progress=98)
     assert tasks.load_state("stale") == {"provider_task_id": "new", "progress": "1"}
+
+def test_separate_provider_slots_keep_one_claim_and_one_queue(redis_conn):
+    first = _enqueue_stage1(redis_conn, "slot-1")
+    second = _enqueue_stage1(redis_conn, "slot-2")
+    high = _enqueue_stage1(redis_conn, "slot-high", high=True)
+    workers = [_make_worker(redis_conn, name=f"slot-worker-{i}") for i in range(3)]
+    workers[1].group_lease_key = "test:lease:second"
+    try:
+        assert workers[0].dequeue_job_and_maintain_ttl(timeout=None)[0].id == high.id
+        assert workers[1].dequeue_job_and_maintain_ttl(timeout=None)[0].id == first.id
+        # Another consumer of slot zero cannot claim the remaining task.
+        assert workers[2].dequeue_job_and_maintain_ttl(timeout=None) is None
+        assert redis_conn.llen("rq:queue:queue_real_to_render") == 1
+        workers[0]._release_active_group_lease()
+        assert workers[2].dequeue_job_and_maintain_ttl(timeout=None)[0].id == second.id
+        assert redis_conn.llen("rq:queue:queue_real_to_render") == 0
+    finally:
+        for worker in workers:
+            worker._release_active_group_lease()

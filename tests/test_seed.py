@@ -96,6 +96,7 @@ def test_seed_survives_submit_retry_and_resume(retry_flow, monkeypatch, seed):
     assert json.loads(flow.state['pipeline_json'])['seed'] == seed
     assert len(calls) == 2 and all(call['seed'] == seed for call in calls)
     assert flow.state['terminal_status'] == 'completed'
+    assert flow.state['provider_node'] == 'default'
 
     # Simulate an older backend recovery request that omits seed for an active
     # task (reset terminal/intermediate state to represent an accepted mid-flight job).
@@ -114,3 +115,4 @@ def test_seed_survives_submit_retry_and_resume(retry_flow, monkeypatch, seed):
     )
     assert len(calls) == 2 and json.loads(flow.state['pipeline_json'])['seed'] == seed
     assert flow.state['terminal_status'] == 'completed'
+    assert flow.state['provider_node'] == 'default'

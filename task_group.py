@@ -1,9 +1,9 @@
 """Task-group Redis coordination shared by the stage-1 worker and recovery loop.
 
-Stage 1 (real_to_render) and Stage 2 (render_to_uv) share one single-GPU host.
+Stage 1 (real_to_render) and Stage 2 (render_to_uv) share a task group.
 This module provides:
 - an atomic Redis lease (`skin_generation:active_group`) ensuring at most one
-  task group executes across workers;
+  task group executes across workers that use the same lease key;
 - live inspection of `[high_]queue_render_to_uv` (tolerating stale/dead RQ
   worker registrations left behind after Redis tunnel disconnects); and
 - stage-2 completion detection combining the explicit GPU-worker completion

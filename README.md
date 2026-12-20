@@ -8,7 +8,7 @@ not import or copy `SkingDataset/DDJ_real2render`.
 ```text
 entropydrop_backend
   -> [high_]queue_real_to_render (all waiting task groups stay queued here)
-  -> this task-group coordinator worker (1 active task group at a time)
+  -> this task-group coordinator worker (1 active task group per lease)
        wait until [high_]queue_render_to_uv is idle & acquire active-group lease
        submit provider task (at most three automatic retries)
        persist provider_task_id in Redis and report it to the backend
@@ -56,8 +56,8 @@ reconciliation; a confirmed network exception uses the bounded retry policy.
 
 ## Task-group serialization and polling
 
-Stage 1 (`real_to_render`) and Stage 2 (`render_to_uv`) share a single GPU host
-and execute as one task group:
+Stage 1 (`real_to_render`) and Stage 2 (`render_to_uv`) execute as one task group. The default
+lease serializes work on a single host.
 
 1. Before dequeuing a new Stage-1 job, `RecoveringWorker` verifies that
    `[high_]queue_render_to_uv` has no live pending/running/retrying work and
@@ -251,3 +251,26 @@ directories, loads the requested runtime lazily, and caches it for later jobs.
 ## License
 
 GNU Affero General Public License v3.0. See `LICENSE`.
+
+## Multiple provider hosts
+
+A provider job ID is valid only at the service which accepted the generation.
+Set `IMAGE_API_NODE` to a stable name for that job store. Workers sharing the
+same service can share the name. Set `IMAGE_API_LEGACY_NODE` to the original
+provider for submissions accepted before this setting existed. Both default
+to `default` for single-host installations.
+
+On every worker, set `IMAGE_API_PEERS` to a JSON object mapping the other
+names to their `base_url` and `api_key`. Keep this configuration in a private
+secret file. See `.env.example` for the shape. The new state field
+`provider_node` stores the name only. A recovering worker polls the original
+provider. A new submission uses the local provider. Unknown names fail closed.
+Update existing coordinators before adding consumers that submit to a new
+provider. Keep peer routes until all accepted jobs have finished.
+
+Use the same Redis queue names and object storage for every host. Assign a
+unique `SKIN_GENERATION_GROUP_LEASE_KEY` per independent generation slot to
+allow concurrent groups. Keep a shared lease for workers that must serialize.
+The Stage-2 gate, task locks, deterministic Stage-2 job IDs and high-priority
+queues still apply across hosts. An intermediate is always uploaded before
+handoff so workers without a local cache hit can download it.

@@ -20,6 +20,7 @@ from rq.exceptions import NoSuchJobError
 from rq.job import Callback, Job
 
 from config import get_settings
+from provider_routes import routes
 from images import (
     InvalidShapeError,
     image_data_url,
@@ -384,11 +385,12 @@ def redis_connection() -> Redis:
 
 
 @lru_cache(maxsize=None)
-def provider_client(provider_model: str) -> RealToRenderProvider:
+def provider_client(provider_model: str, node: str | None = None) -> RealToRenderProvider:
     settings = get_settings()
+    endpoint = routes().endpoint(node) if node is not None else None
     return RealToRenderProvider(
-        base_url=settings.provider_base_url,
-        api_key=settings.provider_api_key,
+        base_url=endpoint.base_url if endpoint else settings.provider_base_url,
+        api_key=endpoint.api_key if endpoint else settings.provider_api_key,
         model=provider_model,
         connect_timeout=settings.provider_connect_timeout,
         read_timeout=settings.provider_read_timeout,
@@ -399,6 +401,14 @@ def provider_client(provider_model: str) -> RealToRenderProvider:
             settings.image_download_direct_fallback
         ),
     )
+
+
+def accepted_client(provider_model: str, state: dict[str, str]) -> RealToRenderProvider:
+    # A retry/recovery job may execute on a different host from the submitter.
+    node = state.get("provider_node") or routes().legacy
+    if node == routes().local:
+        return provider_client(provider_model)
+    return provider_client(provider_model, node)
 
 
 @lru_cache(maxsize=1)
@@ -815,6 +825,7 @@ def _record_stage_retry(
         # A new generation must never reuse a rejected image or its URL/deadline.
         reset_fields = dict(
             submission_state="retry_pending",
+            provider_node="",
             provider_task_id="",
             provider_status="",
             result_url="",
@@ -1280,6 +1291,7 @@ def _submit_provider_attempt(
     save_state(
         log_id,
         submission_state="in_flight",
+        provider_node=routes().local,
         submission_started_at=time.time(),
     )
     report_status(
@@ -1325,6 +1337,7 @@ def _submit_provider_attempt(
     save_state(
         log_id,
         submission_state="accepted",
+        provider_node=routes().local,
         provider_task_id=provider_task_id,
         submitted_at=submitted_at,
         provider_status="running",
@@ -1334,6 +1347,7 @@ def _submit_provider_attempt(
     updated_state = {
         **state,
         "submission_state": "accepted",
+        "provider_node": routes().local,
         "provider_task_id": provider_task_id,
         "submitted_at": str(submitted_at),
         "provider_status": "running",
@@ -1516,8 +1530,8 @@ def _run_task_group(
                     provider_task_id=provider_task_id,
                     poll_number=poll_number,
                 ) as timing:
-                    status = provider_client(
-                        pipeline.provider_model
+                    status = accepted_client(
+                        pipeline.provider_model, state
                     ).get_status(provider_task_id)
                     timing["observed_at"] = round(time.time(), 3)
                     if previous_poll is not None and previous_poll[0] == provider_task_id:
@@ -1657,8 +1671,8 @@ def _run_task_group(
                 log_id,
                 provider_task_id=provider_task_id,
             ) as timing:
-                raw_result = provider_client(
-                    pipeline.provider_model
+                raw_result = accepted_client(
+                    pipeline.provider_model, state
                 ).download_result(result_url)
                 timing["size_mb"] = size_mb(len(raw_result))
         except Exception as exc:

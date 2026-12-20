@@ -5,6 +5,7 @@ from redis import Redis
 from rq import Queue
 
 from config import get_settings
+from provider_routes import routes
 from recovery import RecoveringWorker
 
 
@@ -24,6 +25,7 @@ def configure_job_logging() -> None:
 def main() -> None:
     configure_job_logging()
     settings = get_settings()
+    routes()  # Reject a malformed recovery map before claiming a task.
     requested = (
         sys.argv[1:]
         if len(sys.argv) > 1
