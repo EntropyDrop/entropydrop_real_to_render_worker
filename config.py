@@ -152,13 +152,23 @@ class Settings:
     local_intermediate_cache_dir: str | None = None
     local_intermediate_cache_ttl: int = 3600
     maintenance_interval: int = 300
+    inline_uv: bool = False
+    image_slot: int | None = None
 
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
     outbound_http_proxy = _optional_http_url("OUTBOUND_HTTP_PROXY")
     s3_direct_fallback = _bool("S3_DIRECT_FALLBACK", True)
+    mode = os.getenv("RENDER_TO_UV_MODE", "queue").strip()
+    if mode not in ("queue", "inline_http"):
+        raise ValueError("Invalid RENDER_TO_UV_MODE")
+    slot = os.getenv("IMAGE_API_SLOT", "").strip()
+    if slot and (not slot.isascii() or not slot.isdecimal() or int(slot) >= 256):
+        raise ValueError("Invalid IMAGE_API_SLOT")
     return Settings(
+        inline_uv=mode == "inline_http",
+        image_slot=int(slot) if slot else None,
         redis_url=_required("REDIS_URL"),
         outbound_http_proxy=outbound_http_proxy,
         result_queue_key=os.getenv(

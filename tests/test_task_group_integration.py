@@ -791,3 +791,38 @@ def test_separate_provider_slots_keep_one_claim_and_one_queue(redis_conn):
     finally:
         for worker in workers:
             worker._release_active_group_lease()
+
+
+def test_inline_siblings_do_not_wait_for_unrelated_uv_and_keep_priority(redis_conn):
+    _enqueue_stage1(redis_conn, "next")
+    high = _enqueue_stage1(redis_conn, "paid", high=True)
+    _enqueue_stage2(redis_conn, "unrelated")
+    offline = _make_worker(redis_conn, "unavailable")
+    offline.inline_ready = lambda: False
+    assert offline.dequeue_job_and_maintain_ttl(timeout=None) is None
+    a, b, duplicate = [_make_worker(redis_conn, f"slot-{i}") for i in range(3)]
+    for w in (a, b, duplicate):
+        w.inline_ready = lambda: True
+    b.group_lease_key = "test:other-device"
+    try:
+        assert a.dequeue_job_and_maintain_ttl(timeout=None)[0].id == high.id
+        assert duplicate.dequeue_job_and_maintain_ttl(timeout=None) is None
+        assert b.dequeue_job_and_maintain_ttl(timeout=None)[0].args[0] == "next"
+        assert redis_conn.llen("rq:queue:queue_render_to_uv") == 1
+    finally:
+        for w in (a, b, duplicate):
+            w._release_active_group_lease()
+
+
+def test_healthy_peers_need_no_full_job_or_recovery_lock(redis_conn,monkeypatch):
+    job = _enqueue_stage1(redis_conn, "peer")
+    redis_conn.lpop("rq:queue:queue_real_to_render")
+    redis_conn.hset(job.key, mapping={"status":"started","worker_name":"live"})
+    q=Queue("queue_real_to_render",connection=redis_conn)
+    redis_conn.zadd(q.started_job_registry.key,{job.id+":exec":time.time()+240})
+    redis_conn.hset(Worker.redis_worker_namespace_prefix+"live",
+                    mapping={"current_job":job.id,"last_heartbeat":utcformat(datetime.now(timezone.utc))})
+    def bad(*a,**kw):
+        raise AssertionError("healthy peer should only require batched lookups")
+    monkeypatch.setattr(Job,"fetch",bad)
+    assert recovery.recover_interrupted_jobs(redis_conn,[q],75)==0

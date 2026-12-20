@@ -26,6 +26,10 @@ def main() -> None:
     configure_job_logging()
     settings = get_settings()
     routes()  # Reject a malformed recovery map before claiming a task.
+    ready = None
+    if settings.inline_uv:
+        from inline_uv import LocalUV
+        ready = LocalUV.from_environment(settings).ready
     requested = (
         sys.argv[1:]
         if len(sys.argv) > 1
@@ -42,7 +46,7 @@ def main() -> None:
     queues = [Queue(name, connection=connection) for name in names]
     print(
         f"[*] Task-group stage-1 worker listening on: {names} "
-        f"(gated by {settings.stage2_queue_base})"
+        f"(UV mode: {'inline_http' if settings.inline_uv else settings.stage2_queue_base})"
     )
     worker = RecoveringWorker(
         queues,
@@ -51,6 +55,7 @@ def main() -> None:
         maintenance_interval=settings.maintenance_interval,
         orphan_grace_seconds=settings.orphan_grace,
         group_job_timeout=settings.group_job_timeout,
+        inline_ready=ready,
         stage2_queue_base=settings.stage2_queue_base,
         group_lease_key=settings.group_lease_key,
         group_lease_ttl=settings.group_lease_ttl,

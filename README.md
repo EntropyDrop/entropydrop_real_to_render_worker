@@ -3,7 +3,7 @@
 This is an isolated worker for stage 1 of the image-to-skin pipeline. It does
 not import or copy `SkingDataset/DDJ_real2render`.
 
-## Ownership
+## Default queue mode
 
 ```text
 entropydrop_backend
@@ -56,8 +56,8 @@ reconciliation; a confirmed network exception uses the bounded retry policy.
 
 ## Task-group serialization and polling
 
-Stage 1 (`real_to_render`) and Stage 2 (`render_to_uv`) execute as one task group. The default
-lease serializes work on a single host.
+Stage 1 (`real_to_render`) and Stage 2 (`render_to_uv`) execute as one task group.
+Coordinators sharing a lease key serialize work. In queue mode the following rules apply.
 
 1. Before dequeuing a new Stage-1 job, `RecoveringWorker` verifies that
    `[high_]queue_render_to_uv` has no live pending/running/retrying work and
@@ -73,6 +73,47 @@ lease serializes work on a single host.
 The provider result URL is downloaded immediately because it is valid for only
 two hours. Legacy `poll_real_to_render` and `resume_real_to_render` entry
 points run through the same task-group flow for rolling-upgrade compatibility.
+
+## Same-device HTTP execution
+
+To run both stages on a selected device, install the matching GPU worker's CPU
+client modules on the coordinator. Use a dedicated lease per host and slot.
+Use a private environment file for the provider and UV credentials.
+
+```ini
+RENDER_TO_UV_MODE=inline_http
+RENDER_TO_UV_CLIENT_DIR=/srv/entropydrop_gpu_worker
+SKIN_GENERATION_GROUP_LEASE_KEY=skin_generation:active_group:host-a:0
+IMAGE_API_SLOT=0
+DENSE_UV_HTTP_SLOT=0
+DENSE_UV_HTTP_MODEL=SKING_DDJ_v131
+DENSE_UV_HTTP_BASE_URL=http://127.0.0.1:8793
+```
+
+Set `DENSE_UV_HTTP_API_KEY` and `DENSE_UV_HTTP_RELEASE_SHA256` from the
+trusted release configuration. Only use a private listener or trusted
+tunnel. Both providers must expose readiness. On a single-device provider
+without slot selection, leave `IMAGE_API_SLOT` unset. Multi-device providers
+must acknowledge `X-Image-Slot` and return the actual slot at completion.
+Use the same slot numbering on both services. Duplicate the coordinator for
+slot 1 with both slot settings and a different lease key.
+
+Before dequeue the coordinator checks the assigned endpoints, keeping
+priority ordering on the original input queues. Each slot runs one generation,
+validates and saves its intermediate, submits the same PNG bytes directly
+to the assigned UV endpoint, and uploads the verified skin before taking
+another job. Concurrent slots do not wait for the shared UV queue to clear.
+The controller retries UV inference and storage separately from generation.
+After interruption it verifies the cached PNG or retrieves it from storage.
+Only an explicit generation or silhouette failure advances the provider
+idempotency key. Recovery continues to poll the original provider.
+
+Keep the upgraded queue consumer running for pre-existing jobs and repairs.
+The two paths share a per-job owner and terminal receipt in Redis. Coordinate
+the same result list, cancellation and completion key prefixes and state TTL
+on each host. Drain a coordinator before reverting to `RENDER_TO_UV_MODE=queue`.
+The integration tests use a temporary Unix-socket Redis. Set
+`RENDER_TO_UV_CLIENT_DIR` to a matching checkout for the cross-worker tests.
 
 ## Generated-shape validation
 

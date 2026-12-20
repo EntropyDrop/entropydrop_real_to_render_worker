@@ -142,80 +142,105 @@ def recover_interrupted_jobs(
         for queue in queues:
             pipe.zrange(queue.started_job_registry.key, 0, -1)
         snapshots = pipe.execute()
-    for queue, entries in zip(queues, snapshots):
+    # Avoid fetching, locking and refreshing every active job over the WAN.
+    # This is only a fast negative test. Recheck all suspected orphans under
+    # the existing recovery lock below, including a fresh worker heartbeat.
+    candidates = [(q, *parse_composite_key(as_text(raw)))
+                  for q, entries in zip(queues, snapshots) for raw in entries]
+    if not candidates:
+        return 0
+    with connection.pipeline(transaction=False) as pipe:
+        for _, job_id, _ in candidates:
+            pipe.hmget(Job.key_for(job_id), "status", "worker_name")
+        owners = pipe.execute()
+    live = set()
+    known = {owner for status, owner in owners if status and
+             as_text(status) == "started" and owner}
+    if known:
+        with connection.pipeline(transaction=False) as pipe:
+            for owner in known:
+                pipe.hmget(Worker.redis_worker_namespace_prefix + as_text(owner),
+                           "death", "current_job", "last_heartbeat")
+            heartbeats = pipe.execute()
+        now = datetime.now(timezone.utc)
+        for owner, (death, current, stamp) in zip(known, heartbeats):
+            if not death and current and stamp:
+                if (now - utcparse(as_text(stamp))).total_seconds() <= orphan_grace_seconds:
+                    live.add((owner, as_text(current)))
+    for (queue, job_id, execution_id), (_, owner) in zip(candidates, owners):
         registry = queue.started_job_registry
-        for raw in entries:
-            job_id, execution_id = parse_composite_key(as_text(raw))
-            try:
-                job = Job.fetch(job_id, connection=connection)
-            except NoSuchJobError:
-                continue
-            if job.func_name not in RECOVERABLE_TASKS:
-                continue
+        if (owner, job_id) in live:
+            continue
+        try:
+            job = Job.fetch(job_id, connection=connection)
+        except NoSuchJobError:
+            continue
+        if job.func_name not in RECOVERABLE_TASKS:
+            continue
 
-            lock = connection.lock(
-                f"real_to_render:recovery:{job_id}",
-                timeout=30,
-                blocking_timeout=0,
-            )
-            if not lock.acquire(blocking=False):
+        lock = connection.lock(
+            f"real_to_render:recovery:{job_id}",
+            timeout=30,
+            blocking_timeout=0,
+        )
+        if not lock.acquire(blocking=False):
+            continue
+        try:
+            composite_key = f"{job_id}:{execution_id}"
+            if connection.zscore(registry.key, composite_key) is None:
                 continue
-            try:
-                composite_key = f"{job_id}:{execution_id}"
-                if connection.zscore(registry.key, composite_key) is None:
-                    continue
-                job.refresh()
-                if job.get_status(refresh=False) != JobStatus.STARTED:
-                    continue
-                if worker_owns_job(
-                    connection,
-                    job,
-                    orphan_grace_seconds,
-                ):
-                    continue
-                dead_worker_name = getattr(job, "worker_name", None)
-                log_id = _extract_stage1_log_id(job)
-                if dead_worker_name and log_id:
-                    try:
-                        force_release_task_lock_for_worker(
-                            connection,
-                            log_id,
-                            dead_worker_name,
-                        )
-                    except Exception as exc:
-                        logger.warning(
-                            "Failed to release stage task lock for %s (dead worker %s): %s",
-                            log_id,
-                            dead_worker_name,
-                            exc,
-                        )
-                requeue_interrupted_job(
-                    connection,
-                    queue,
-                    job,
-                    execution_id,
-                )
-                if dead_worker_name:
-                    try:
-                        force_release_group_lease_for_worker(
-                            connection,
-                            group_lease_key,
-                            dead_worker_name,
-                        )
-                    except Exception as exc:
-                        logger.warning(
-                            "Failed to release group lease for dead worker %s: %s",
-                            dead_worker_name,
-                            exc,
-                        )
-                recovered += 1
-                logger.warning(
-                    "Recovered interrupted real-to-render job %s from %s",
-                    job_id,
-                    queue.name,
-                )
-            finally:
-                lock.release()
+            job.refresh()
+            if job.get_status(refresh=False) != JobStatus.STARTED:
+                continue
+            if worker_owns_job(
+                connection,
+                job,
+                orphan_grace_seconds,
+            ):
+                continue
+            dead_worker_name = getattr(job, "worker_name", None)
+            log_id = _extract_stage1_log_id(job)
+            if dead_worker_name and log_id:
+                try:
+                    force_release_task_lock_for_worker(
+                        connection,
+                        log_id,
+                        dead_worker_name,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to release stage task lock for %s (dead worker %s): %s",
+                        log_id,
+                        dead_worker_name,
+                        exc,
+                    )
+            requeue_interrupted_job(
+                connection,
+                queue,
+                job,
+                execution_id,
+            )
+            if dead_worker_name:
+                try:
+                    force_release_group_lease_for_worker(
+                        connection,
+                        group_lease_key,
+                        dead_worker_name,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to release group lease for dead worker %s: %s",
+                        dead_worker_name,
+                        exc,
+                    )
+            recovered += 1
+            logger.warning(
+                "Recovered interrupted real-to-render job %s from %s",
+                job_id,
+                queue.name,
+            )
+        finally:
+            lock.release()
     return recovered
 
 
@@ -232,8 +257,10 @@ class RecoveringWorker(Worker):
         group_lease_ttl: int = 120,
         group_gate_poll_interval: float = 1.0,
         recovery_interval: int = 15,
+        inline_ready=None,
         **kwargs,
     ):
+        self.inline_ready = inline_ready
         self.recovery_interval = recovery_interval
         self._next_recovery = 0.0
         self.orphan_grace_seconds = orphan_grace_seconds
@@ -299,12 +326,12 @@ class RecoveringWorker(Worker):
         timeout: int | None,
         max_idle_time: int | None = None,
     ) -> tuple[Job, Queue] | None:
-        """Dequeue the next stage-1 job only when stage 2 and the group lease are idle.
+        """Acquire the device lease after checking queue mode or local readiness.
 
         Keeping waiting jobs in Redis until the prior task group finishes both
         Stage 1 and Stage 2 guarantees:
-        - zero GPU overlap between FIBO2 (stage 1) and Dense UV (stage 2);
-        - no premature submission into FIBO2's internal FIFO queue; and
+        - serial generation and UV inference within the same lease;
+        - no premature submission to the provider's internal queue, and
         - Pro priority promotions always take effect ahead of queued normal jobs.
         """
         qnames = ",".join(self.queue_names())
@@ -346,7 +373,15 @@ class RecoveringWorker(Worker):
                     time.sleep(self.group_gate_poll_interval)
                     continue
 
-                if stage2_has_pending_work(
+                if self.inline_ready is not None:
+                    # Do not claim on behalf of a cold or unhealthy device.
+                    if not self.inline_ready():
+                        if timeout is None or (max_idle_time is not None and
+                                time.monotonic() - idle_since >= max_idle_time):
+                            return None
+                        time.sleep(max(2, self.group_gate_poll_interval))
+                        continue
+                elif stage2_has_pending_work(
                     self.connection,
                     self.stage2_queue_base,
                 ):
@@ -389,7 +424,7 @@ class RecoveringWorker(Worker):
 
                 # Re-verify stage 2 under the lease to close the race where
                 # another worker enqueued stage 2 right before we acquired it.
-                if stage2_has_pending_work(
+                if self.inline_ready is None and stage2_has_pending_work(
                     self.connection,
                     self.stage2_queue_base,
                 ):

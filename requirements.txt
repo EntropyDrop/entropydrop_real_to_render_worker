@@ -4,3 +4,4 @@ python-dotenv>=1,<2
 redis>=5,<8
 requests>=2.31,<3
 rq>=2.2,<3
+httpx>=0.27,<1

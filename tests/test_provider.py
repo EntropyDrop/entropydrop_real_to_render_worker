@@ -214,3 +214,18 @@ def test_submit_preserves_immediate_terminal_failure(status, error):
         provider.submit(["source"], "prompt", "1:1", "1K")
     assert failure.value.status.status == status
     assert failure.value.status.error == error
+
+
+def test_slot_request_must_be_acknowledged_and_honored():
+    session = RecordingSession()
+    c = RealToRenderProvider("http://test", "test", "m", 1, 2, 3, session=session, slot=0)
+    with pytest.raises(ProviderProtocolError, match="acknowledge"):
+        c.submit(["source"], "p", "1:1", "1K", seed=0, idempotency_key="a")
+    assert session.calls[0][2]["headers"]["X-Image-Slot"] == "0"
+    assert session.calls[0][2]["headers"]["Idempotency-Key"] == "a"
+    session.post = lambda *a, **kw: FakeResponse({"id":"p", "status":"running", "requested_slot":0})
+    assert c.submit(["source"], "p", "1:1", "1K", seed=0) == "p"
+    session.get = lambda *a, **kw: FakeResponse({"id":"p", "status":"succeeded",
+                     "requested_slot":0, "slot":1, "results":[{"url":"http://test/out"}]})
+    with pytest.raises(ProviderProtocolError, match="different slot"):
+        c.get_status("p")

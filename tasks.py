@@ -1,4 +1,5 @@
 import json
+import hashlib
 import logging
 import time
 import traceback
@@ -392,6 +393,7 @@ def provider_client(provider_model: str, node: str | None = None) -> RealToRende
         base_url=endpoint.base_url if endpoint else settings.provider_base_url,
         api_key=endpoint.api_key if endpoint else settings.provider_api_key,
         model=provider_model,
+        slot=None if endpoint else getattr(settings, "image_slot", None),
         connect_timeout=settings.provider_connect_timeout,
         read_timeout=settings.provider_read_timeout,
         download_timeout=settings.image_download_timeout,
@@ -832,6 +834,7 @@ def _record_stage_retry(
             result_deadline="",
             result_url_obtained_at="",
             intermediate_key="",
+            intermediate_sha256="",
             soft_timeout_at="",
             progress=0,
         )
@@ -976,6 +979,26 @@ def real_to_render_job_failure(
         logger.warning(
             "Stage-1 group job for %s stopped after stage-2 handoff; leaving render_to_uv intact",
             log_id,
+        )
+        return
+    if (
+        state.get("intermediate_key")
+        and state.get("recovery_phase") in {"inline_uv", "handoff_pending"}
+        and getattr(get_settings(), "inline_uv", False)
+    ):
+        # Interrupted inline work is recoverable from the committed PNG. RQ
+        # infrastructure retries take precedence over a second continuation.
+        if getattr(job, "retries_left", 0):
+            return
+        _, pipeline = resolve_task_pipeline(
+            None, state.get("model_version"), None, state.get("pipeline_json"),
+        )
+        schedule_poll(
+            log_id, bool(job.args[1]), provider_task_id or "",
+            float(state.get("submitted_at") or time.time()),
+            job.args[4] if len(job.args) > 4 else "",
+            max(_state_int(state, "poll_number") + 1, int(time.time())),
+            state["model_version"], pipeline, delay_seconds=2,
         )
         return
     if _state_int(state, "retry_poll_number") > _state_int(state, "poll_number"):
@@ -1292,6 +1315,7 @@ def _submit_provider_attempt(
         log_id,
         submission_state="in_flight",
         provider_node=routes().local,
+        provider_slot=getattr(get_settings(), "image_slot", None),
         submission_started_at=time.time(),
     )
     report_status(
@@ -1302,6 +1326,16 @@ def _submit_provider_attempt(
     )
     try:
         with timed_step("provider_submit_api", log_id) as timing:
+            extra = {}
+            if getattr(get_settings(), "inline_uv", False):
+                # A submit timeout may have reached the local service. Only a
+                # confirmed generation/shape failure warrants a fresh attempt.
+                attempt = (_state_int(state, "provider_generation_attempts") +
+                           _state_int(state, "validate_shape_attempts"))
+                extra["idempotency_key"] = hashlib.sha256(
+                    f"render:{log_id}:{attempt}".encode()
+                ).hexdigest()
+                timing["image_slot"] = getattr(get_settings(), "image_slot", None)
             provider_task_id = provider_client(
                 pipeline.provider_model
             ).submit(
@@ -1309,6 +1343,7 @@ def _submit_provider_attempt(
                 prompt=prompt,
                 aspect_ratio=pipeline.aspect_ratio,
                 image_size=pipeline.image_size,
+                **extra,
                 **({"seed": pipeline.seed} if pipeline.seed is not None else {}),
             )
             timing["provider_task_id"] = provider_task_id
@@ -1380,7 +1415,7 @@ def _run_task_group(
 
     The task does not return until both stages finish (or the task fails or is
     cancelled), keeping strict end-to-end ordering and avoiding GPU contention
-    between FIBO2 and Dense UV.
+    between generation and UV extraction.
     """
     settings = get_settings()
     state = load_state(log_id)
@@ -1445,6 +1480,7 @@ def _run_task_group(
 
     # --- Stage 1: real_to_render (submit -> poll -> download -> validate -> upload) ---
     intermediate_key = state.get("intermediate_key") or ""
+    normalized_png = None
     fast_poll = settings.poll_interval == 1
     next_poll_at = None
     previous_poll = None
@@ -1813,6 +1849,7 @@ def _run_task_group(
             provider_status="succeeded",
             progress=100,
             intermediate_key=intermediate_key,
+            intermediate_sha256=hashlib.sha256(normalized_png).hexdigest(),
             dimensions=f"{dimensions[0]}x{dimensions[1]}",
             recovery_phase="handoff_pending",
         )
@@ -1824,6 +1861,26 @@ def _run_task_group(
         state.get("recovery_phase") in {"waiting_render_to_uv", "complete"}
         or state.get("terminal_status") == "handed_off"
     )
+    if getattr(settings, "inline_uv", False) and not already_handed_off:
+        from inline_uv import LocalUV, run_inline
+        lock = _active_stage_lock.get()
+        if lock is None or not lock.local.token:
+            raise RuntimeError("Inline UV requires the active task lock")
+        with timed_step("inline_uv", log_id) as timing:
+            outcome = run_inline(
+                settings=settings, client=LocalUV.from_environment(settings),
+                db=redis_connection(), token=lock.local.token, state=state,
+                log_id=log_id, is_public=is_public, model=resolved_model_version,
+                pipeline=pipeline, key=intermediate_key, content=normalized_png,
+                storage=object_storage(), timing=timing, renew=_extend_stage_lock,
+                wait=_sleep_cancellable,
+            )
+            timing["stage2_outcome"] = outcome
+        if outcome == "cancelled":
+            cancel_stage(log_id)
+        if outcome != "queued":
+            return
+        already_handed_off = True
     if not already_handed_off:
         if is_task_cancelled(log_id):
             cancel_stage(log_id)

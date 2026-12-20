@@ -121,7 +121,12 @@ class RealToRenderProvider:
         api_use_proxy: bool = False,
         download_direct_fallback: bool = True,
         session: requests.Session | None = None,
+        *,
+        slot: int | None = None,
     ):
+        if slot is not None and (type(slot) is not int or not 0 <= slot < 256):
+            raise ValueError("Invalid image provider slot")
+        self.slot = slot
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.timeout = (connect_timeout, read_timeout)
@@ -149,12 +154,18 @@ class RealToRenderProvider:
         aspect_ratio: str,
         image_size: str,
         seed: int | None = None,
+        idempotency_key: str | None = None,
     ) -> str:
         if seed is not None and (type(seed) is not int or not 0 <= seed <= 0xFFFFFFFF):
             raise ValueError("seed must be an integer in [0, 4294967295]")
+        headers = self.headers.copy()
+        if self.slot is not None:
+            headers["X-Image-Slot"] = str(self.slot)
+        if idempotency_key:
+            headers["Idempotency-Key"] = idempotency_key
         response = self.session.post(
             f"{self.base_url}/v1/api/generate",
-            headers=self.headers,
+            headers=headers,
             json={
                 "model": self.model,
                 "prompt": prompt,
@@ -169,6 +180,8 @@ class RealToRenderProvider:
         )
         response.raise_for_status()
         payload = response.json()
+        if self.slot is not None and payload.get("requested_slot") != self.slot:
+            raise ProviderProtocolError("Image provider did not acknowledge the configured slot")
         if "status" in payload:
             status = ProviderStatus.from_payload(payload)
             if status.status in TERMINAL_FAILURE_STATUSES:
@@ -189,9 +202,14 @@ class RealToRenderProvider:
             proxies=self.api_proxies,
         )
         response.raise_for_status()
-        return ProviderStatus.from_payload(
-            response.json(), fallback_task_id=task_id
-        )
+        payload = response.json()
+        if payload.get("id", task_id) != task_id:
+            raise ProviderProtocolError("Image provider returned a different task")
+        if (payload.get("requested_slot") is not None and
+                payload.get("status") == "succeeded" and
+                payload.get("slot") != payload["requested_slot"]):
+            raise ProviderProtocolError("Image provider returned a different slot")
+        return ProviderStatus.from_payload(payload, fallback_task_id=task_id)
 
     def download_result(self, url: str) -> bytes:
         def origin(value: str):
