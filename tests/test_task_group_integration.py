@@ -826,3 +826,28 @@ def test_healthy_peers_need_no_full_job_or_recovery_lock(redis_conn,monkeypatch)
         raise AssertionError("healthy peer should only require batched lookups")
     monkeypatch.setattr(Job,"fetch",bad)
     assert recovery.recover_interrupted_jobs(redis_conn,[q],75)==0
+
+
+
+def test_drain_does_not_restart_scheduler(redis_conn, monkeypatch):
+    worker = _make_worker(redis_conn, "draining")
+    calls = []
+    monkeypatch.setattr(worker, "recover_interrupted_jobs", lambda: calls.append("recovery"))
+    worker._stop_requested = True
+    worker.run_maintenance_tasks()
+    assert calls == []
+
+
+def test_stop_during_recovery_does_not_restart_scheduler(redis_conn, monkeypatch):
+    worker = _make_worker(redis_conn, "draining-during-check")
+    calls = []
+
+    def stop():
+        worker._stop_requested = True
+
+    worker.scheduler = SimpleNamespace(
+        _process=None, acquire_locks=lambda **kwargs: calls.append("scheduler")
+    )
+    monkeypatch.setattr(worker, "recover_interrupted_jobs", stop)
+    worker.run_maintenance_tasks()
+    assert worker._stop_requested and calls == []

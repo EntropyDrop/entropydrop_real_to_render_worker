@@ -289,10 +289,16 @@ class RecoveringWorker(Worker):
         return time.monotonic() >= self._next_recovery or super().should_run_maintenance_tasks
 
     def run_maintenance_tasks(self):
+        # RQ runs maintenance before testing the warm-stop flag. Starting a
+        # fresh scheduler here can strand teardown waiting for its child.
+        if self._stop_requested:
+            return
         # Recover before RQ can expire abandoned executions. Check scheduler
         # health on the short interval even between full cleanups.
         self.recover_interrupted_jobs()
         self._next_recovery = time.monotonic() + self.recovery_interval
+        if self._stop_requested:
+            return
         if super().should_run_maintenance_tasks:
             super().run_maintenance_tasks()
         elif self.scheduler and (
